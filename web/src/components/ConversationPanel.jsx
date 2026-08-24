@@ -352,7 +352,7 @@ const ConversationPanel = ({
                                             }}
                                             disabled={disabled}
                                             sx={{
-                                                pr: 10,
+                                                pr: 21,
                                                 '&:hover': {
                                                     bgcolor: isDark ? alpha('#22B8CF', 0.08) : alpha('#15AABF', 0.06),
                                                 },
@@ -366,8 +366,9 @@ const ConversationPanel = ({
                                             }}
                                         >
                                             <ListItemText
+                                                sx={{ minWidth: 0 }}
                                                 primary={
-                                                    <Box>
+                                                    <Box sx={{ minWidth: 0, overflow: 'hidden' }}>
                                                         {conversation.connection && (
                                                             <Typography
                                                                 variant="caption"
@@ -387,6 +388,8 @@ const ConversationPanel = ({
                                                             sx={{
                                                                 fontWeight: conversation.id === currentConversationId ? 600 : 400,
                                                                 color: isDark ? '#F1F5F9' : '#1F2937',
+                                                                // Hard cap so long titles don't run under the rename/delete icons.
+                                                                maxWidth: '190px',
                                                             }}
                                                         >
                                                             {conversation.title}
@@ -394,9 +397,13 @@ const ConversationPanel = ({
                                                     </Box>
                                                 }
                                                 secondary={formatRelativeDate(conversation.updated_at)}
-                                                secondaryTypographyProps={{
-                                                    variant: 'caption',
-                                                    sx: { color: isDark ? '#64748B' : '#9CA3AF' },
+                                                slotProps={{
+                                                    secondary: {
+                                                        variant: 'caption',
+                                                        sx: {
+                                                            color: isDark ? '#64748B' : '#9CA3AF',
+                                                        },
+                                                    },
                                                 }}
                                             />
                                         </ListItemButton>
@@ -437,7 +444,7 @@ const ConversationPanel = ({
             </Drawer>
 
             {/* Delete Single Conversation Dialog */}
-            <Dialog open={deleteDialogOpen} onClose={handleCancelDelete} PaperProps={dialogPaperProps}>
+            <Dialog open={deleteDialogOpen} onClose={handleCancelDelete} slotProps={{ paper: dialogPaperProps }}>
                 <DialogTitle sx={{ color: isDark ? '#F1F5F9' : '#1F2937' }}>
                     Delete Conversation?
                 </DialogTitle>
@@ -475,7 +482,7 @@ const ConversationPanel = ({
             </Dialog>
 
             {/* Delete All Conversations Dialog */}
-            <Dialog open={deleteAllDialogOpen} onClose={handleCancelDeleteAll} PaperProps={dialogPaperProps}>
+            <Dialog open={deleteAllDialogOpen} onClose={handleCancelDeleteAll} slotProps={{ paper: dialogPaperProps }}>
                 <DialogTitle sx={{ color: isDark ? '#F1F5F9' : '#1F2937' }}>
                     Delete All Conversations?
                 </DialogTitle>
@@ -513,7 +520,7 @@ const ConversationPanel = ({
             </Dialog>
 
             {/* Rename Conversation Dialog */}
-            <Dialog open={renameDialogOpen} onClose={handleCancelRename} PaperProps={dialogPaperProps}>
+            <Dialog open={renameDialogOpen} onClose={handleCancelRename} slotProps={{ paper: dialogPaperProps }}>
                 <DialogTitle sx={{ color: isDark ? '#F1F5F9' : '#1F2937' }}>
                     Rename Conversation
                 </DialogTitle>
@@ -528,6 +535,9 @@ const ConversationPanel = ({
                         onChange={(e) => setNewTitle(e.target.value)}
                         onKeyDown={(e) => {
                             if (e.key === 'Enter' && newTitle.trim()) {
+                                // Prevents the dialog's focus-restore-on-close from re-triggering
+                                // the rename icon's click via the browser's native Enter handling.
+                                e.preventDefault();
                                 handleConfirmRename();
                             }
                         }}

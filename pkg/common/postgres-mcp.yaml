@@ -10,6 +10,13 @@ databases:
     user: postgres
     # Password can be set via PGEDGE_DB_PASSWORD environment variable
     sslmode: prefer
+    # Client certificate authentication, used instead of, or alongside,
+    # a password. sslcert and sslkey must be set together.
+    # sslcert: "/path/to/client.crt"
+    # sslkey: "/path/to/client.key"
+    # CA certificate used to verify the server. Only consulted when
+    # sslmode is require, verify-ca, or verify-full.
+    # sslrootcert: "/path/to/ca.crt"
     pool_max_conns: 10
     pool_min_conns: 2
     pool_max_conn_idle_time: "5m"
@@ -76,18 +83,21 @@ builtins:
 # Enable to allow generating embeddings for semantic search
 #embedding:
     #enabled: false
-    #provider: "openai"  # Options: "voyage", "openai", "ollama"
+    #provider: "openai"  # Options: "voyage", "openai", "gemini", "ollama"
     #model: "text-embedding-3-small"
 
     # API key files (recommended for production)
     # voyage_api_key_file: "~/.voyage-api-key"
     # openai_api_key_file: "~/.openai-api-key"
+    # gemini_api_key_file: "~/.gemini-api-key"
 
-    # Or use environment variables: VOYAGE_API_KEY, OPENAI_API_KEY
+    # Or use environment variables: VOYAGE_API_KEY, OPENAI_API_KEY,
+    # GEMINI_API_KEY
 
     # Optional: Custom base URLs for API proxies
     # voyage_base_url: ""  # Default: https://api.voyageai.com/v1/embeddings
     # openai_base_url: ""  # Default: https://api.openai.com/v1
+    # gemini_base_url: ""  # Default: https://generativelanguage.googleapis.com
 
 # HTTP server settings
 http:
@@ -112,25 +122,31 @@ http:
 # LLM proxy settings (optional - for web UI)
 llm:
   enabled: false
-  # provider: anthropic  # anthropic, openai, or ollama
+  # provider: anthropic  # anthropic, openai, gemini, or ollama
   # Set API keys via environment variables:
-  # ANTHROPIC_API_KEY or OPENAI_API_KEY
+  # ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
+  # Optional: Custom base URLs for API proxies
+  # anthropic_base_url: ""  # Default: https://api.anthropic.com
+  # openai_base_url: ""  # Default: https://api.openai.com
+  # gemini_base_url: ""  # Default: https://generativelanguage.googleapis.com
 
 # Knowledgebase database (for similarity_search tool)
 # Requires pgedge-ai-kb package
 knowledgebase:
   enabled: true
   database_path: /usr/share/pgedge/pgedge-ai-kb/kb.db
-  #embedding_provider: "voyage"
+  #embedding_provider: "voyage"  # Options: "voyage", "openai", "gemini", "ollama"
   #embedding_model: "voyage-3"
 
   # API key files for knowledgebase embeddings
   # embedding_voyage_api_key_file: "~/.voyage-api-key"
   # embedding_openai_api_key_file: "~/.openai-api-key"
+  # embedding_gemini_api_key_file: "~/.gemini-api-key"
 
   # Optional: Custom base URLs for knowledgebase embedding API proxies
   # embedding_voyage_base_url: ""  # Default: https://api.voyageai.com/v1/embeddings
   # embedding_openai_base_url: ""  # Default: https://api.openai.com/v1
+  # embedding_gemini_base_url: ""  # Default: https://generativelanguage.googleapis.com
 
 # Custom prompts and resources (optional)
 # custom_definitions_path: /etc/pgedge/custom-definitions.yaml

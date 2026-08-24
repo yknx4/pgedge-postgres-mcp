@@ -53,9 +53,6 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.LLM.MaxTokens != 4096 {
 		t.Errorf("Expected default max tokens 4096, got %d", cfg.LLM.MaxTokens)
 	}
-	if cfg.LLM.Temperature != 0.7 {
-		t.Errorf("Expected default temperature 0.7, got %f", cfg.LLM.Temperature)
-	}
 
 	// Test knowledgebase defaults
 	if cfg.Knowledgebase.Enabled {
@@ -303,6 +300,43 @@ func TestBuildConnectionString(t *testing.T) {
 				ConnectTimeout: "not-a-duration",
 			},
 			expected: "postgres://postgres@localhost:5432/testdb",
+		},
+		{
+			name: "with sslcert and sslkey",
+			config: NamedDatabaseConfig{
+				User:     "postgres",
+				Host:     "localhost",
+				Port:     5432,
+				Database: "testdb",
+				SSLCert:  "/certs/client.crt",
+				SSLKey:   "/certs/client.key",
+			},
+			expected: "postgres://postgres@localhost:5432/testdb?sslcert=%2Fcerts%2Fclient.crt&sslkey=%2Fcerts%2Fclient.key",
+		},
+		{
+			name: "with sslrootcert alone",
+			config: NamedDatabaseConfig{
+				User:        "postgres",
+				Host:        "localhost",
+				Port:        5432,
+				Database:    "testdb",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			expected: "postgres://postgres@localhost:5432/testdb?sslrootcert=%2Fcerts%2Fca.crt",
+		},
+		{
+			name: "with sslmode, sslcert, sslkey, and sslrootcert combined",
+			config: NamedDatabaseConfig{
+				User:        "postgres",
+				Host:        "localhost",
+				Port:        5432,
+				Database:    "testdb",
+				SSLMode:     "verify-full",
+				SSLCert:     "/certs/client.crt",
+				SSLKey:      "/certs/client.key",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			expected: "postgres://postgres@localhost:5432/testdb?sslcert=%2Fcerts%2Fclient.crt&sslkey=%2Fcerts%2Fclient.key&sslmode=verify-full&sslrootcert=%2Fcerts%2Fca.crt",
 		},
 	}
 
@@ -724,6 +758,55 @@ databases:
 	}
 }
 
+// TestLoadConfigWithRetiredTemperature covers the compatibility promise made
+// when the llm.temperature option was retired: an existing configuration file
+// that still sets it must load without complaint, the option simply having no
+// effect. The server no longer sends a temperature at all, leaving the choice
+// to the provider, because several current models reject the parameter.
+func TestLoadConfigWithRetiredTemperature(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	configContent := `
+http:
+    enabled: true
+    auth:
+        enabled: false
+databases:
+    - name: testdb
+      host: localhost
+      port: 5432
+      user: testuser
+      database: test
+llm:
+    enabled: true
+    provider: anthropic
+    model: claude-opus-5
+    max_tokens: 2048
+    temperature: 0.7
+`
+	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	flags := CLIFlags{ConfigFileSet: true, ConfigFile: configPath}
+	cfg, err := LoadConfig(configPath, flags)
+	if err != nil {
+		t.Fatalf("a config carrying the retired temperature option should still load: %v", err)
+	}
+
+	// The rest of the llm block must survive alongside the ignored option.
+	if !cfg.LLM.Enabled {
+		t.Error("expected LLM to be enabled")
+	}
+	if cfg.LLM.Model != "claude-opus-5" {
+		t.Errorf("expected model 'claude-opus-5', got %q", cfg.LLM.Model)
+	}
+	if cfg.LLM.MaxTokens != 2048 {
+		t.Errorf("expected max tokens 2048, got %d", cfg.LLM.MaxTokens)
+	}
+}
+
 func TestLoadConfigNonExistentFile(t *testing.T) {
 	// Test with ConfigFileSet=true (should error)
 	flags := CLIFlags{ConfigFileSet: true, ConfigFile: "/nonexistent/config.yaml"}
@@ -824,6 +907,207 @@ func TestMergePerAttemptTimeout(t *testing.T) {
 	}
 }
 
+// A configuration source is free to set a single subordinate field and say
+// nothing about the provider or the enabled flag. Gating the section on those
+// two alone discarded the whole source, so a file that named only a base URL
+// or a key file was silently ignored.
+func TestMergeLLMSectionWithoutProviderOrEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		src  LLMConfig
+		want func(*testing.T, *LLMConfig)
+	}{
+		{
+			name: "base URL alone",
+			src:  LLMConfig{GeminiBaseURL: "https://gemini.proxy.example.com"},
+			want: func(t *testing.T, got *LLMConfig) {
+				if got.GeminiBaseURL != "https://gemini.proxy.example.com" {
+					t.Errorf("LLM.GeminiBaseURL = %q, want the merged value", got.GeminiBaseURL)
+				}
+			},
+		},
+		{
+			name: "key file alone",
+			src:  LLMConfig{AnthropicAPIKeyFile: "/etc/pgedge/anthropic.key"},
+			want: func(t *testing.T, got *LLMConfig) {
+				if got.AnthropicAPIKeyFile != "/etc/pgedge/anthropic.key" {
+					t.Errorf("LLM.AnthropicAPIKeyFile = %q, want the merged value", got.AnthropicAPIKeyFile)
+				}
+			},
+		},
+		{
+			name: "max tokens alone",
+			src:  LLMConfig{MaxTokens: 8192},
+			want: func(t *testing.T, got *LLMConfig) {
+				if got.MaxTokens != 8192 {
+					t.Errorf("LLM.MaxTokens = %d, want the merged value", got.MaxTokens)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := defaultConfig()
+			mergeConfig(dest, &Config{LLM: tc.src})
+			tc.want(t, &dest.LLM)
+		})
+	}
+}
+
+// The enabled flag is a plain bool, so an omitted one is indistinguishable
+// from an explicit false. Now that a source setting only a subordinate field
+// merges at all, copying the flag unconditionally would let such a source
+// switch off an LLM that another source had turned on.
+func TestMergeLLMEnabledSurvivesASubordinateOnlySource(t *testing.T) {
+	dest := defaultConfig()
+	dest.LLM.Enabled = true
+	dest.LLM.Provider = "anthropic"
+
+	mergeConfig(dest, &Config{LLM: LLMConfig{GeminiBaseURL: "https://gemini.proxy.example.com"}})
+
+	if !dest.LLM.Enabled {
+		t.Error("LLM.Enabled = false, want it left enabled by a source that says nothing about it")
+	}
+	if dest.LLM.Provider != "anthropic" {
+		t.Errorf("LLM.Provider = %q, want it left alone", dest.LLM.Provider)
+	}
+	if dest.LLM.GeminiBaseURL != "https://gemini.proxy.example.com" {
+		t.Errorf("LLM.GeminiBaseURL = %q, want the merged value", dest.LLM.GeminiBaseURL)
+	}
+}
+
+// The embedding section carried the identical guard, so it merges on the same
+// terms and needs the same two guarantees.
+func TestMergeEmbeddingSectionWithoutProviderOrEnabled(t *testing.T) {
+	dest := defaultConfig()
+	dest.Embedding.Enabled = true
+
+	mergeConfig(dest, &Config{Embedding: EmbeddingConfig{
+		GeminiBaseURL: "https://embed.proxy.example.com",
+	}})
+
+	if dest.Embedding.GeminiBaseURL != "https://embed.proxy.example.com" {
+		t.Errorf("Embedding.GeminiBaseURL = %q, want the merged value", dest.Embedding.GeminiBaseURL)
+	}
+	if !dest.Embedding.Enabled {
+		t.Error("Embedding.Enabled = false, want it left enabled by a source that says nothing about it")
+	}
+}
+
+// An entirely empty source must still change nothing, which is what stops the
+// relaxed guard from turning every merge into a full overwrite.
+func TestMergeEmptySourceLeavesTheConfigurationAlone(t *testing.T) {
+	dest := defaultConfig()
+	dest.LLM.Enabled = true
+	dest.LLM.Provider = "openai"
+	dest.LLM.MaxTokens = 1234
+	before := dest.LLM
+
+	mergeConfig(dest, &Config{})
+
+	if dest.LLM != before {
+		t.Errorf("LLM = %+v after an empty merge, want it unchanged at %+v", dest.LLM, before)
+	}
+}
+
+func TestMergeLLMBaseURLs(t *testing.T) {
+	dest := defaultConfig()
+	src := &Config{
+		LLM: LLMConfig{
+			Provider:         "gemini",
+			AnthropicBaseURL: "https://anthropic.proxy.example.com",
+			OpenAIBaseURL:    "https://openai.proxy.example.com",
+			GeminiBaseURL:    "https://gemini.proxy.example.com",
+		},
+	}
+
+	mergeConfig(dest, src)
+
+	if dest.LLM.AnthropicBaseURL != "https://anthropic.proxy.example.com" {
+		t.Errorf("LLM.AnthropicBaseURL = %q, want the merged value", dest.LLM.AnthropicBaseURL)
+	}
+	if dest.LLM.OpenAIBaseURL != "https://openai.proxy.example.com" {
+		t.Errorf("LLM.OpenAIBaseURL = %q, want the merged value", dest.LLM.OpenAIBaseURL)
+	}
+	if dest.LLM.GeminiBaseURL != "https://gemini.proxy.example.com" {
+		t.Errorf("LLM.GeminiBaseURL = %q, want the merged value", dest.LLM.GeminiBaseURL)
+	}
+
+	// An empty source value must leave an already merged value alone.
+	mergeConfig(dest, &Config{LLM: LLMConfig{Provider: "gemini"}})
+	if dest.LLM.GeminiBaseURL != "https://gemini.proxy.example.com" {
+		t.Errorf("LLM.GeminiBaseURL = %q after an empty merge, want it preserved", dest.LLM.GeminiBaseURL)
+	}
+}
+
+func TestApplyEnvironmentVariables_LLMBaseURLs(t *testing.T) {
+	t.Setenv("PGEDGE_ANTHROPIC_BASE_URL", "https://anthropic.proxy.example.com")
+	t.Setenv("PGEDGE_OPENAI_BASE_URL", "https://openai.proxy.example.com")
+	t.Setenv("PGEDGE_GEMINI_BASE_URL", "https://gemini.proxy.example.com")
+
+	cfg := defaultConfig()
+	applyEnvironmentVariables(cfg)
+
+	if cfg.LLM.AnthropicBaseURL != "https://anthropic.proxy.example.com" {
+		t.Errorf("LLM.AnthropicBaseURL = %q, want the environment value", cfg.LLM.AnthropicBaseURL)
+	}
+	if cfg.LLM.OpenAIBaseURL != "https://openai.proxy.example.com" {
+		t.Errorf("LLM.OpenAIBaseURL = %q, want the environment value", cfg.LLM.OpenAIBaseURL)
+	}
+	if cfg.LLM.GeminiBaseURL != "https://gemini.proxy.example.com" {
+		t.Errorf("LLM.GeminiBaseURL = %q, want the environment value", cfg.LLM.GeminiBaseURL)
+	}
+}
+
+// TestGeminiBaseURLNamespaces guards the naming split between the chat side
+// and the embedding side. The embedding providers deliberately carry an
+// _EMBEDDING_ infix so that PGEDGE_GEMINI_BASE_URL stays free for the LLM,
+// and neither variable may bleed into the other's configuration. Both
+// directions are now observable, since Gemini embedding support supplies the
+// embedding half of the pair.
+func TestGeminiBaseURLNamespaces(t *testing.T) {
+	t.Run("embedding variable leaves the LLM base URL alone", func(t *testing.T) {
+		t.Setenv("PGEDGE_GEMINI_BASE_URL", "")
+		t.Setenv("PGEDGE_GEMINI_EMBEDDING_BASE_URL", "https://embed.proxy.example.com")
+
+		cfg := defaultConfig()
+		applyEnvironmentVariables(cfg)
+
+		if cfg.LLM.GeminiBaseURL != "" {
+			t.Errorf("LLM.GeminiBaseURL = %q, want it untouched by the embedding variable",
+				cfg.LLM.GeminiBaseURL)
+		}
+		if cfg.Embedding.GeminiBaseURL != "https://embed.proxy.example.com" {
+			t.Errorf("Embedding.GeminiBaseURL = %q, want the environment value",
+				cfg.Embedding.GeminiBaseURL)
+		}
+	})
+
+	t.Run("LLM variable leaves the embedding settings alone", func(t *testing.T) {
+		t.Setenv("PGEDGE_GEMINI_EMBEDDING_BASE_URL", "")
+		t.Setenv("PGEDGE_GEMINI_BASE_URL", "https://gemini.proxy.example.com")
+
+		cfg := defaultConfig()
+		before := cfg.Embedding
+		applyEnvironmentVariables(cfg)
+
+		if cfg.LLM.GeminiBaseURL != "https://gemini.proxy.example.com" {
+			t.Errorf("LLM.GeminiBaseURL = %q, want the environment value", cfg.LLM.GeminiBaseURL)
+		}
+		// Gemini embedding support landed separately, so the embedding block
+		// now has a Gemini base URL of its own; the LLM variable must leave
+		// it, and the rest of the block, alone.
+		if cfg.Embedding.GeminiBaseURL != "" {
+			t.Errorf("Embedding.GeminiBaseURL = %q, want it untouched by the LLM variable",
+				cfg.Embedding.GeminiBaseURL)
+		}
+		if cfg.Embedding != before {
+			t.Errorf("Embedding config = %+v, want it unchanged at %+v", cfg.Embedding, before)
+		}
+	})
+}
+
 func TestApplyCLIFlags(t *testing.T) {
 	cfg := defaultConfig()
 	flags := CLIFlags{
@@ -854,6 +1138,58 @@ func TestApplyCLIFlags(t *testing.T) {
 	}
 }
 
+func TestApplyCLIFlags_SSLCerts(t *testing.T) {
+	cfg := defaultConfig()
+	flags := CLIFlags{
+		DBSSLCertSet:     true,
+		DBSSLCert:        "/cli/client.crt",
+		DBSSLKeySet:      true,
+		DBSSLKey:         "/cli/client.key",
+		DBSSLRootCertSet: true,
+		DBSSLRootCert:    "/cli/ca.crt",
+	}
+
+	if err := applyCLIFlags(cfg, flags); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// A lone SSL cert flag (with no other DB flags set) should still
+	// trigger creation of the default database, just like DBUserSet does.
+	if len(cfg.Databases) != 1 {
+		t.Fatalf("expected 1 database to be created, got %d", len(cfg.Databases))
+	}
+	db := cfg.Databases[0]
+	if db.SSLCert != "/cli/client.crt" {
+		t.Errorf("SSLCert = %q, want /cli/client.crt", db.SSLCert)
+	}
+	if db.SSLKey != "/cli/client.key" {
+		t.Errorf("SSLKey = %q, want /cli/client.key", db.SSLKey)
+	}
+	if db.SSLRootCert != "/cli/ca.crt" {
+		t.Errorf("SSLRootCert = %q, want /cli/ca.crt", db.SSLRootCert)
+	}
+}
+
+func TestApplyCLIFlags_SSLCertsOverrideConfigFile(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Databases = []NamedDatabaseConfig{{
+		Name: "default", User: "postgres",
+		SSLCert: "/configured/client.crt",
+	}}
+	flags := CLIFlags{
+		DBSSLCertSet: true,
+		DBSSLCert:    "/cli/client.crt",
+	}
+
+	if err := applyCLIFlags(cfg, flags); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got := cfg.Databases[0].SSLCert; got != "/cli/client.crt" {
+		t.Errorf("SSLCert = %q, want /cli/client.crt (CLI flag should override config file)", got)
+	}
+}
+
 func TestSetStringFromEnv(t *testing.T) {
 	os.Setenv("TEST_STRING_VAR", "test_value")
 	defer os.Unsetenv("TEST_STRING_VAR")
@@ -870,6 +1206,251 @@ func TestSetStringFromEnv(t *testing.T) {
 	setStringFromEnv(&dest, "NONEXISTENT_VAR")
 	if dest != "original" {
 		t.Errorf("expected 'original' (unchanged), got %q", dest)
+	}
+}
+
+func TestSetStringSliceFromEnv(t *testing.T) {
+	const key = "TEST_STRING_SLICE_VAR"
+
+	tests := []struct {
+		name     string
+		envValue string
+		initial  []string
+		expected []string
+	}{
+		{
+			name:     "single entry",
+			envValue: "192.0.2.1",
+			expected: []string{"192.0.2.1"},
+		},
+		{
+			name:     "multiple entries",
+			envValue: "192.0.2.1,192.0.2.2",
+			expected: []string{"192.0.2.1", "192.0.2.2"},
+		},
+		{
+			name:     "surrounding whitespace is trimmed",
+			envValue: " 192.0.2.1 , 192.0.2.0/24 ",
+			expected: []string{"192.0.2.1", "192.0.2.0/24"},
+		},
+		{
+			name:     "empty entries are dropped",
+			envValue: "192.0.2.1,,192.0.2.2,",
+			expected: []string{"192.0.2.1", "192.0.2.2"},
+		},
+		{
+			name:     "the variable replaces a configured list",
+			envValue: "192.0.2.9",
+			initial:  []string{"198.51.100.1", "198.51.100.2"},
+			expected: []string{"192.0.2.9"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			os.Setenv(key, tt.envValue)
+			defer os.Unsetenv(key)
+
+			dest := tt.initial
+			setStringSliceFromEnv(&dest, key)
+
+			if len(dest) != len(tt.expected) {
+				t.Fatalf("expected %v, got %v", tt.expected, dest)
+			}
+			for i, want := range tt.expected {
+				if dest[i] != want {
+					t.Errorf("entry %d: expected %q, got %q", i, want, dest[i])
+				}
+			}
+		})
+	}
+
+	// An unset variable must leave any configured list alone
+	os.Unsetenv(key)
+	dest := []string{"198.51.100.1"}
+	setStringSliceFromEnv(&dest, key)
+	if len(dest) != 1 || dest[0] != "198.51.100.1" {
+		t.Errorf("expected the configured list to be unchanged, got %v", dest)
+	}
+}
+
+func TestClientIPConfigDefaults(t *testing.T) {
+	cfg := defaultConfig()
+
+	if cfg.HTTP.ClientIP.Source != "socket" {
+		t.Errorf("expected the default client IP source to be 'socket', got %q", cfg.HTTP.ClientIP.Source)
+	}
+	if cfg.HTTP.ClientIP.Header != "X-Real-IP" {
+		t.Errorf("expected the default client IP header to be 'X-Real-IP', got %q", cfg.HTTP.ClientIP.Header)
+	}
+	if len(cfg.HTTP.ClientIP.TrustedProxies) != 0 {
+		t.Errorf("expected no trusted proxies by default, got %v", cfg.HTTP.ClientIP.TrustedProxies)
+	}
+}
+
+func TestAllowedOriginsDefaults(t *testing.T) {
+	cfg := defaultConfig()
+
+	// Empty is meaningful: it selects the loopback-only policy that keeps
+	// a default deployment safe from DNS rebinding without any
+	// configuration at all.
+	if len(cfg.HTTP.AllowedOrigins) != 0 {
+		t.Errorf("expected no configured origins by default, got %v", cfg.HTTP.AllowedOrigins)
+	}
+}
+
+func TestMergeAllowedOrigins(t *testing.T) {
+	dest := defaultConfig()
+	src := &Config{
+		HTTP: HTTPConfig{
+			AllowedOrigins: []string{"https://mcp.example.com"},
+		},
+	}
+
+	mergeConfig(dest, src)
+
+	if len(dest.HTTP.AllowedOrigins) != 1 || dest.HTTP.AllowedOrigins[0] != "https://mcp.example.com" {
+		t.Fatalf("expected the configured origin to be merged, got %v", dest.HTTP.AllowedOrigins)
+	}
+
+	// An empty list must not clear a value already merged in, or a later
+	// partial config file would silently narrow the policy back to
+	// loopback and lock out the deployment's own web client.
+	mergeConfig(dest, &Config{})
+	if len(dest.HTTP.AllowedOrigins) != 1 {
+		t.Errorf("expected the configured origin to remain, got %v", dest.HTTP.AllowedOrigins)
+	}
+}
+
+func TestApplyEnvironmentVariables_AllowedOrigins(t *testing.T) {
+	os.Setenv("PGEDGE_HTTP_ALLOWED_ORIGINS", "https://a.example, https://b.example")
+	defer os.Unsetenv("PGEDGE_HTTP_ALLOWED_ORIGINS")
+
+	cfg := defaultConfig()
+	applyEnvironmentVariables(cfg)
+
+	expected := []string{"https://a.example", "https://b.example"}
+	if len(cfg.HTTP.AllowedOrigins) != len(expected) {
+		t.Fatalf("expected %v, got %v", expected, cfg.HTTP.AllowedOrigins)
+	}
+	for i, want := range expected {
+		if cfg.HTTP.AllowedOrigins[i] != want {
+			t.Errorf("origin %d = %q, want %q", i, cfg.HTTP.AllowedOrigins[i], want)
+		}
+	}
+}
+
+func TestApplyEnvironmentVariables_AllowedOriginsMalformedValues(t *testing.T) {
+	// A malformed value must reach NewOriginPolicy intact so startup can
+	// refuse it and say why. Silently reducing "," to an empty list would
+	// select the loopback-only default, leaving the operator running a
+	// policy they never asked for; that fails closed rather than open, but
+	// it is still not the policy they configured.
+	malformed := []struct {
+		name  string
+		value string
+	}{
+		{"only a comma", ","},
+		{"trailing comma", "https://a.example,"},
+		{"blank between commas", "https://a.example,,https://b.example"},
+		{"whitespace only", "   "},
+	}
+
+	for _, tt := range malformed {
+		t.Run(tt.name, func(t *testing.T) {
+			os.Setenv("PGEDGE_HTTP_ALLOWED_ORIGINS", tt.value)
+			defer os.Unsetenv("PGEDGE_HTTP_ALLOWED_ORIGINS")
+
+			cfg := defaultConfig()
+			applyEnvironmentVariables(cfg)
+
+			if tt.name == "whitespace only" {
+				// Indistinguishable from unset, so the default stands.
+				if len(cfg.HTTP.AllowedOrigins) != 0 {
+					t.Errorf("expected a whitespace-only value to be treated as unset, got %v",
+						cfg.HTTP.AllowedOrigins)
+				}
+				return
+			}
+
+			// Every other case must retain a blank entry, which is what
+			// makes it an error rather than an empty list.
+			blanks := 0
+			for _, origin := range cfg.HTTP.AllowedOrigins {
+				if origin == "" {
+					blanks++
+				}
+			}
+			if blanks == 0 {
+				t.Errorf("expected a blank entry to survive for %q, got %v",
+					tt.value, cfg.HTTP.AllowedOrigins)
+			}
+		})
+	}
+}
+
+func TestMergeClientIPConfig(t *testing.T) {
+	dest := defaultConfig()
+	src := &Config{
+		HTTP: HTTPConfig{
+			ClientIP: ClientIPConfig{
+				Source:         "header",
+				Header:         "X-Forwarded-For",
+				TrustedProxies: []string{"192.0.2.1", "192.0.2.0/24"},
+			},
+		},
+	}
+
+	mergeConfig(dest, src)
+
+	if dest.HTTP.ClientIP.Source != "header" {
+		t.Errorf("expected source 'header', got %q", dest.HTTP.ClientIP.Source)
+	}
+	if dest.HTTP.ClientIP.Header != "X-Forwarded-For" {
+		t.Errorf("expected header 'X-Forwarded-For', got %q", dest.HTTP.ClientIP.Header)
+	}
+	if len(dest.HTTP.ClientIP.TrustedProxies) != 2 {
+		t.Fatalf("expected 2 trusted proxies, got %v", dest.HTTP.ClientIP.TrustedProxies)
+	}
+
+	// An empty source must not clear a value already merged in
+	mergeConfig(dest, &Config{})
+	if dest.HTTP.ClientIP.Source != "header" {
+		t.Errorf("expected source to remain 'header', got %q", dest.HTTP.ClientIP.Source)
+	}
+	if len(dest.HTTP.ClientIP.TrustedProxies) != 2 {
+		t.Errorf("expected trusted proxies to remain, got %v", dest.HTTP.ClientIP.TrustedProxies)
+	}
+}
+
+func TestApplyEnvironmentVariables_ClientIP(t *testing.T) {
+	vars := map[string]string{
+		"PGEDGE_HTTP_CLIENT_IP_SOURCE":          "header",
+		"PGEDGE_HTTP_CLIENT_IP_HEADER":          "X-Forwarded-For",
+		"PGEDGE_HTTP_CLIENT_IP_TRUSTED_PROXIES": "192.0.2.1, 192.0.2.0/24",
+	}
+	for key, value := range vars {
+		os.Setenv(key, value)
+		defer os.Unsetenv(key)
+	}
+
+	cfg := defaultConfig()
+	applyEnvironmentVariables(cfg)
+
+	if cfg.HTTP.ClientIP.Source != "header" {
+		t.Errorf("expected source 'header', got %q", cfg.HTTP.ClientIP.Source)
+	}
+	if cfg.HTTP.ClientIP.Header != "X-Forwarded-For" {
+		t.Errorf("expected header 'X-Forwarded-For', got %q", cfg.HTTP.ClientIP.Header)
+	}
+	expected := []string{"192.0.2.1", "192.0.2.0/24"}
+	if len(cfg.HTTP.ClientIP.TrustedProxies) != len(expected) {
+		t.Fatalf("expected %v, got %v", expected, cfg.HTTP.ClientIP.TrustedProxies)
+	}
+	for i, want := range expected {
+		if cfg.HTTP.ClientIP.TrustedProxies[i] != want {
+			t.Errorf("entry %d: expected %q, got %q", i, want, cfg.HTTP.ClientIP.TrustedProxies[i])
+		}
 	}
 }
 
@@ -1019,6 +1600,76 @@ func TestApplyEnvironmentVariables_Builtins(t *testing.T) {
 			t.Errorf("%s: expected false after env var override, got true", c.name)
 		}
 	}
+}
+
+func TestApplyEnvironmentVariables_DatabaseSSLCerts(t *testing.T) {
+	t.Run("PGEDGE_DB_ vars are applied", func(t *testing.T) {
+		t.Setenv("PGEDGE_DB_SSLCERT", "/pgedge/client.crt")
+		t.Setenv("PGEDGE_DB_SSLKEY", "/pgedge/client.key")
+		t.Setenv("PGEDGE_DB_SSLROOTCERT", "/pgedge/ca.crt")
+
+		cfg := defaultConfig()
+		cfg.Databases = []NamedDatabaseConfig{{Name: "default", User: "postgres"}}
+		applyEnvironmentVariables(cfg)
+
+		db := cfg.Databases[0]
+		if db.SSLCert != "/pgedge/client.crt" {
+			t.Errorf("SSLCert = %q, want /pgedge/client.crt", db.SSLCert)
+		}
+		if db.SSLKey != "/pgedge/client.key" {
+			t.Errorf("SSLKey = %q, want /pgedge/client.key", db.SSLKey)
+		}
+		if db.SSLRootCert != "/pgedge/ca.crt" {
+			t.Errorf("SSLRootCert = %q, want /pgedge/ca.crt", db.SSLRootCert)
+		}
+	})
+
+	t.Run("libpq-standard PG vars are used as fallback", func(t *testing.T) {
+		t.Setenv("PGSSLCERT", "/libpq/client.crt")
+		t.Setenv("PGSSLKEY", "/libpq/client.key")
+		t.Setenv("PGSSLROOTCERT", "/libpq/ca.crt")
+
+		cfg := defaultConfig()
+		cfg.Databases = []NamedDatabaseConfig{{Name: "default", User: "postgres"}}
+		applyEnvironmentVariables(cfg)
+
+		db := cfg.Databases[0]
+		if db.SSLCert != "/libpq/client.crt" {
+			t.Errorf("SSLCert = %q, want /libpq/client.crt", db.SSLCert)
+		}
+		if db.SSLKey != "/libpq/client.key" {
+			t.Errorf("SSLKey = %q, want /libpq/client.key", db.SSLKey)
+		}
+		if db.SSLRootCert != "/libpq/ca.crt" {
+			t.Errorf("SSLRootCert = %q, want /libpq/ca.crt", db.SSLRootCert)
+		}
+	})
+
+	t.Run("PGEDGE_DB_ vars take precedence over PG vars", func(t *testing.T) {
+		t.Setenv("PGEDGE_DB_SSLCERT", "/pgedge/client.crt")
+		t.Setenv("PGSSLCERT", "/libpq/client.crt")
+
+		cfg := defaultConfig()
+		cfg.Databases = []NamedDatabaseConfig{{Name: "default", User: "postgres"}}
+		applyEnvironmentVariables(cfg)
+
+		if got := cfg.Databases[0].SSLCert; got != "/pgedge/client.crt" {
+			t.Errorf("SSLCert = %q, want /pgedge/client.crt (PGEDGE_DB_SSLCERT should win)", got)
+		}
+	})
+
+	t.Run("config file value is not overridden when no env vars are set", func(t *testing.T) {
+		cfg := defaultConfig()
+		cfg.Databases = []NamedDatabaseConfig{{
+			Name: "default", User: "postgres",
+			SSLCert: "/configured/client.crt",
+		}}
+		applyEnvironmentVariables(cfg)
+
+		if got := cfg.Databases[0].SSLCert; got != "/configured/client.crt" {
+			t.Errorf("SSLCert = %q, want /configured/client.crt (should be left untouched)", got)
+		}
+	})
 }
 
 func TestParseHostEntries(t *testing.T) {
@@ -1347,6 +1998,119 @@ func TestNamedDatabaseConfig_Validate(t *testing.T) {
 			wantErr: true,
 			errMsg:  "invalid hostname",
 		},
+		{
+			name: "sslcert without sslkey",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database: "mydb",
+				SSLCert:  "/certs/client.crt",
+			},
+			wantErr: true,
+			errMsg:  "sslcert",
+		},
+		{
+			name: "sslkey without sslcert",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database: "mydb",
+				SSLKey:   "/certs/client.key",
+			},
+			wantErr: true,
+			errMsg:  "sslkey",
+		},
+		{
+			name: "sslcert and sslkey together",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database: "mydb",
+				SSLCert:  "/certs/client.crt",
+				SSLKey:   "/certs/client.key",
+			},
+			wantErr: false,
+		},
+		// sslrootcert is threaded through verbatim under every sslmode,
+		// mirroring libpq/psql: pgx consults it only under the verifying
+		// modes and silently ignores it otherwise, so none of these are
+		// rejected at config time.
+		{
+			name: "sslrootcert without an sslmode defaults to prefer and is accepted",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode disable is accepted (ignored by pgx)",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "disable",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode allow is accepted (ignored by pgx)",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "allow",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode prefer is accepted (ignored by pgx)",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "prefer",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode require is valid",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "require",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode verify-ca is valid",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "verify-ca",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
+		{
+			name: "sslrootcert with sslmode verify-full is valid",
+			config: NamedDatabaseConfig{
+				Name: "db1", User: "postgres",
+				Host: "localhost", Port: 5432,
+				Database:    "mydb",
+				SSLMode:     "verify-full",
+				SSLRootCert: "/certs/ca.crt",
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1398,5 +2162,274 @@ func TestPerAttemptTimeoutFromEnv(t *testing.T) {
 	}
 	if cfg.Knowledgebase.EmbeddingPerAttemptTimeout != 20 {
 		t.Errorf("Knowledgebase.EmbeddingPerAttemptTimeout = %d, want 20", cfg.Knowledgebase.EmbeddingPerAttemptTimeout)
+	}
+}
+
+func TestGeminiEmbeddingFromEnv(t *testing.T) {
+	t.Setenv("PGEDGE_GEMINI_API_KEY", "server-gemini-key")
+	t.Setenv("PGEDGE_GEMINI_EMBEDDING_BASE_URL", "https://gemini.example.com")
+	t.Setenv("PGEDGE_KB_GEMINI_API_KEY", "kb-gemini-key")
+	t.Setenv("PGEDGE_KB_GEMINI_BASE_URL", "https://kb-gemini.example.com")
+
+	cfg := defaultConfig()
+	applyEnvironmentVariables(cfg)
+
+	if cfg.Embedding.GeminiAPIKey != "server-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want %q", cfg.Embedding.GeminiAPIKey, "server-gemini-key")
+	}
+	if cfg.Embedding.GeminiBaseURL != "https://gemini.example.com" {
+		t.Errorf("Embedding.GeminiBaseURL = %q, want %q", cfg.Embedding.GeminiBaseURL, "https://gemini.example.com")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiAPIKey != "kb-gemini-key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKey = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiAPIKey, "kb-gemini-key")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiBaseURL != "https://kb-gemini.example.com" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiBaseURL = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiBaseURL, "https://kb-gemini.example.com")
+	}
+}
+
+func TestGeminiEmbeddingFromEnvFallback(t *testing.T) {
+	// The unprefixed GEMINI_API_KEY is the documented fallback, matching
+	// the handling of VOYAGE_API_KEY and OPENAI_API_KEY.
+	t.Setenv("PGEDGE_GEMINI_API_KEY", "")
+	t.Setenv("PGEDGE_KB_GEMINI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "fallback-gemini-key")
+
+	cfg := defaultConfig()
+	applyEnvironmentVariables(cfg)
+
+	if cfg.Embedding.GeminiAPIKey != "fallback-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want %q", cfg.Embedding.GeminiAPIKey, "fallback-gemini-key")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiAPIKey != "fallback-gemini-key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKey = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiAPIKey, "fallback-gemini-key")
+	}
+}
+
+func TestGeminiEmbeddingKeyFromFile(t *testing.T) {
+	// Neither environment variable is set, so the key file is consulted.
+	t.Setenv("PGEDGE_GEMINI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("PGEDGE_KB_GEMINI_API_KEY", "")
+
+	tmpDir := t.TempDir()
+	embeddingKeyFile := filepath.Join(tmpDir, "gemini_embedding_key.txt")
+	if err := os.WriteFile(embeddingKeyFile, []byte("file-gemini-key\n"), 0600); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+	kbKeyFile := filepath.Join(tmpDir, "gemini_kb_key.txt")
+	if err := os.WriteFile(kbKeyFile, []byte("file-kb-gemini-key\n"), 0600); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+
+	cfg := defaultConfig()
+	cfg.Embedding.GeminiAPIKeyFile = embeddingKeyFile
+	cfg.Knowledgebase.EmbeddingGeminiAPIKeyFile = kbKeyFile
+	applyEnvironmentVariables(cfg)
+
+	if cfg.Embedding.GeminiAPIKey != "file-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want %q", cfg.Embedding.GeminiAPIKey, "file-gemini-key")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiAPIKey != "file-kb-gemini-key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKey = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiAPIKey, "file-kb-gemini-key")
+	}
+}
+
+func TestGeminiEmbeddingEnvBeatsKeyFile(t *testing.T) {
+	t.Setenv("PGEDGE_GEMINI_API_KEY", "env-gemini-key")
+
+	tmpDir := t.TempDir()
+	keyFile := filepath.Join(tmpDir, "gemini_key.txt")
+	if err := os.WriteFile(keyFile, []byte("file-gemini-key\n"), 0600); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+
+	cfg := defaultConfig()
+	cfg.Embedding.GeminiAPIKeyFile = keyFile
+	applyEnvironmentVariables(cfg)
+
+	if cfg.Embedding.GeminiAPIKey != "env-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want the environment value", cfg.Embedding.GeminiAPIKey)
+	}
+}
+
+func TestMergeGeminiEmbeddingConfig(t *testing.T) {
+	dest := defaultConfig()
+	src := &Config{
+		Embedding: EmbeddingConfig{
+			Provider:         "gemini",
+			Model:            "gemini-embedding-001",
+			GeminiAPIKey:     "merged-gemini-key",
+			GeminiAPIKeyFile: "/etc/pgedge/gemini.key",
+			GeminiBaseURL:    "https://gemini.example.com",
+		},
+		Knowledgebase: KnowledgebaseConfig{
+			Enabled:                   true,
+			DatabasePath:              "/var/lib/pgedge/kb.db",
+			EmbeddingProvider:         "gemini",
+			EmbeddingGeminiAPIKey:     "merged-kb-gemini-key",
+			EmbeddingGeminiAPIKeyFile: "/etc/pgedge/kb-gemini.key",
+			EmbeddingGeminiBaseURL:    "https://kb-gemini.example.com",
+		},
+	}
+
+	mergeConfig(dest, src)
+
+	if dest.Embedding.Provider != "gemini" {
+		t.Errorf("Embedding.Provider = %q, want %q", dest.Embedding.Provider, "gemini")
+	}
+	if dest.Embedding.GeminiAPIKey != "merged-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want %q", dest.Embedding.GeminiAPIKey, "merged-gemini-key")
+	}
+	if dest.Embedding.GeminiAPIKeyFile != "/etc/pgedge/gemini.key" {
+		t.Errorf("Embedding.GeminiAPIKeyFile = %q, want %q", dest.Embedding.GeminiAPIKeyFile, "/etc/pgedge/gemini.key")
+	}
+	if dest.Embedding.GeminiBaseURL != "https://gemini.example.com" {
+		t.Errorf("Embedding.GeminiBaseURL = %q, want %q", dest.Embedding.GeminiBaseURL, "https://gemini.example.com")
+	}
+	if dest.Knowledgebase.EmbeddingGeminiAPIKey != "merged-kb-gemini-key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKey = %q, want %q", dest.Knowledgebase.EmbeddingGeminiAPIKey, "merged-kb-gemini-key")
+	}
+	if dest.Knowledgebase.EmbeddingGeminiAPIKeyFile != "/etc/pgedge/kb-gemini.key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKeyFile = %q, want %q", dest.Knowledgebase.EmbeddingGeminiAPIKeyFile, "/etc/pgedge/kb-gemini.key")
+	}
+	if dest.Knowledgebase.EmbeddingGeminiBaseURL != "https://kb-gemini.example.com" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiBaseURL = %q, want %q", dest.Knowledgebase.EmbeddingGeminiBaseURL, "https://kb-gemini.example.com")
+	}
+}
+
+// TestSwitchingEmbeddingProviderAloneLeavesModelEmpty guards against the
+// default Model value leaking across providers. defaultConfig used to
+// seed both Embedding.Model and Knowledgebase.EmbeddingModel with
+// Ollama's "nomic-embed-text", so a config that set only provider,
+// which every documented example pairs with model but nothing enforces,
+// kept that Ollama model name after merging. newEmbedClient only applies
+// its own per-provider default (e.g. gemini-embedding-001) when Model
+// is empty, so the stale value silently reached the provider: a live
+// Gemini request for model "nomic-embed-text" was confirmed to fail
+// with a 404 rather than the clear configuration error this is meant
+// to produce instead.
+func TestSwitchingEmbeddingProviderAloneLeavesModelEmpty(t *testing.T) {
+	dest := defaultConfig()
+	src := &Config{
+		Embedding: EmbeddingConfig{
+			Provider: "gemini",
+		},
+		Knowledgebase: KnowledgebaseConfig{
+			EmbeddingProvider: "gemini",
+		},
+	}
+
+	mergeConfig(dest, src)
+
+	if dest.Embedding.Model != "" {
+		t.Errorf("Embedding.Model = %q, want empty so newEmbedClient applies gemini's own default",
+			dest.Embedding.Model)
+	}
+	if dest.Knowledgebase.EmbeddingModel != "" {
+		t.Errorf("Knowledgebase.EmbeddingModel = %q, want empty so newEmbedClient applies gemini's own default",
+			dest.Knowledgebase.EmbeddingModel)
+	}
+}
+
+// TestDefaultOllamaModelStillAppliesWithNoConfig confirms the fix above
+// does not change behaviour for a config that sets nothing at all:
+// Provider stays "ollama" and Model stays empty, which is exactly the
+// input newEmbedClient's own ollama case already defaults to
+// "nomic-embed-text" for, so the zero-config path is unaffected.
+func TestDefaultOllamaModelStillAppliesWithNoConfig(t *testing.T) {
+	cfg := defaultConfig()
+
+	if cfg.Embedding.Provider != "ollama" {
+		t.Errorf("Embedding.Provider = %q, want ollama", cfg.Embedding.Provider)
+	}
+	if cfg.Embedding.Model != "" {
+		t.Errorf("Embedding.Model = %q, want empty (newEmbedClient supplies nomic-embed-text for ollama)",
+			cfg.Embedding.Model)
+	}
+	if cfg.Knowledgebase.EmbeddingProvider != "ollama" {
+		t.Errorf("Knowledgebase.EmbeddingProvider = %q, want ollama", cfg.Knowledgebase.EmbeddingProvider)
+	}
+	if cfg.Knowledgebase.EmbeddingModel != "" {
+		t.Errorf("Knowledgebase.EmbeddingModel = %q, want empty (newEmbedClient supplies nomic-embed-text for ollama)",
+			cfg.Knowledgebase.EmbeddingModel)
+	}
+}
+
+func TestLoadGeminiEmbeddingConfigFromYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := `
+embedding:
+  enabled: true
+  provider: gemini
+  gemini_api_key: yaml-gemini-key
+  gemini_base_url: https://gemini.example.com
+knowledgebase:
+  enabled: true
+  database_path: /var/lib/pgedge/kb.db
+  embedding_provider: gemini
+  embedding_gemini_api_key: yaml-kb-gemini-key
+  embedding_gemini_base_url: https://kb-gemini.example.com
+`
+	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	cfg, err := loadConfigFile(configPath)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if cfg.Embedding.GeminiAPIKey != "yaml-gemini-key" {
+		t.Errorf("Embedding.GeminiAPIKey = %q, want %q", cfg.Embedding.GeminiAPIKey, "yaml-gemini-key")
+	}
+	if cfg.Embedding.GeminiBaseURL != "https://gemini.example.com" {
+		t.Errorf("Embedding.GeminiBaseURL = %q, want %q", cfg.Embedding.GeminiBaseURL, "https://gemini.example.com")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiAPIKey != "yaml-kb-gemini-key" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiAPIKey = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiAPIKey, "yaml-kb-gemini-key")
+	}
+	if cfg.Knowledgebase.EmbeddingGeminiBaseURL != "https://kb-gemini.example.com" {
+		t.Errorf("Knowledgebase.EmbeddingGeminiBaseURL = %q, want %q", cfg.Knowledgebase.EmbeddingGeminiBaseURL, "https://kb-gemini.example.com")
+	}
+}
+
+// TestMergeTraceMetadataOnlyPreservesExplicitFalse guards against a
+// regression to a plain bool for TraceMetadataOnly, which cannot tell
+// "the file didn't mention this" apart from "the file explicitly set it
+// to false" (both parse to the zero value): a truthy-only merge would
+// silently ignore a file's explicit false and leave dest's prior true in
+// place. Using a pointer, like the Builtins.Tools.* fields, must let an
+// explicit false in src override a true already in dest.
+func TestMergeTraceMetadataOnlyPreservesExplicitFalse(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
+	dest := defaultConfig()
+	dest.TraceMetadataOnly = &trueVal
+
+	src := &Config{TraceMetadataOnly: &falseVal}
+	mergeConfig(dest, src)
+
+	if dest.IsTraceMetadataOnly() {
+		t.Error("expected src's explicit false to override dest's true, but dest is still true")
+	}
+}
+
+// TestMergeTraceMetadataOnlyNilLeavesDestUnchanged confirms the other
+// half of the same contract: when src doesn't mention the field at all
+// (nil), the merge must not clobber whatever dest already had.
+func TestMergeTraceMetadataOnlyNilLeavesDestUnchanged(t *testing.T) {
+	trueVal := true
+
+	dest := defaultConfig()
+	dest.TraceMetadataOnly = &trueVal
+
+	src := &Config{}
+	mergeConfig(dest, src)
+
+	if !dest.IsTraceMetadataOnly() {
+		t.Error("expected dest's true to survive a merge where src leaves the field nil")
 	}
 }

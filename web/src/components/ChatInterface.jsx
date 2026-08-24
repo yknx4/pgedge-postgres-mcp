@@ -13,6 +13,7 @@ import { Box, Paper, useTheme } from '@mui/material';
 import { useAuth } from '../contexts/AuthContext';
 import { useLLMProcessing } from '../contexts/LLMProcessingContext';
 import { useDatabaseContext } from '../contexts/DatabaseContext';
+import { useConversationActions } from '../contexts/ConversationActionsContext';
 import { useLocalStorageBoolean } from '../hooks/useLocalStorage';
 import { useQueryHistory } from '../hooks/useQueryHistory';
 import { useMCPClient } from '../hooks/useMCPClient';
@@ -22,10 +23,22 @@ import MessageInput from './MessageInput';
 import ProviderSelector from './ProviderSelector';
 import PromptPopover from './PromptPopover';
 import WriteQueryConfirmDialog from './WriteQueryConfirmDialog';
-import { isWriteQuery } from '../utils/queryClassify';
+import { writeConfirmationSubject } from '../utils/queryClassify';
 import { sseChat } from '../utils/sseChat';
+import { formatChatError } from '../utils/modelErrors';
+import {
+    createToolRepeatGuard,
+    buildRepeatedToolFailureMessage,
+} from '../utils/toolRepeatGuard';
+import { conversationToMarkdown, downloadMarkdown } from '../lib/conversationExport';
 
 const MAX_AGENTIC_LOOPS = 50;
+// Consecutive failures of the same tool, called with the same arguments,
+// that end the agentic loop early. Three allows a transient failure plus
+// one considered retry, whilst still catching a model that has locked on
+// to repeating a call that cannot succeed; without it the loop grinds all
+// the way to MAX_AGENTIC_LOOPS, spending a request on every attempt.
+const MAX_IDENTICAL_TOOL_FAILURES = 3;
 // Compact if estimated tokens exceed this threshold.
 // Note: Anthropic rate limits are typically 30k-60k input tokens/minute cumulative.
 // Setting lower allows multiple requests within the rate limit window.
@@ -444,6 +457,7 @@ const compactMessages = async (messages, sessionToken, maxTokens = 100000, recen
 const ChatInterface = ({ conversations }) => {
     const { sessionToken, forceLogout } = useAuth();
     const { setIsProcessing } = useLLMProcessing();
+    const { registerActions } = useConversationActions();
     const theme = useTheme();
     const isDark = theme.palette.mode === 'dark';
 
@@ -677,7 +691,11 @@ const ChatInterface = ({ conversations }) => {
 
     // Handle message sending
     const handleSend = useCallback(async () => {
-        if (!input.trim() || loading || !mcpClient) return;
+        // Switching providers refetches that provider's model list
+        // asynchronously; selectedModel still holds the previous
+        // provider's model until it resolves. Sending in that window
+        // would pair the new provider with a model it never advertised.
+        if (!input.trim() || loading || !mcpClient || llmProviders.loadingModels) return;
 
         const userMessage = {
             role: 'user',
@@ -738,6 +756,7 @@ const ChatInterface = ({ conversations }) => {
             const activity = [];
             let loopCount = 0;
             let rateLimitRetryCount = 0;
+            const toolRepeatGuard = createToolRepeatGuard(MAX_IDENTICAL_TOOL_FAILURES);
 
             // Agentic loop
             while (loopCount < MAX_AGENTIC_LOOPS) {
@@ -960,6 +979,14 @@ const ChatInterface = ({ conversations }) => {
                     // once per block.
                     const toolResultMessages = [];
                     for (const toolUseBlock of toolUses) {
+                        // A batch of parallel tool_use blocks can repeat the
+                        // same failing call several times in one response;
+                        // stop issuing further calls the moment the guard
+                        // has already tripped on an earlier one this batch.
+                        if (toolRepeatGuard.getTripped()) {
+                            break;
+                        }
+
                         const toolUse = toolUseBlock.tool_use || toolUseBlock;
                         const toolUseId = toolUse.id;
                         const toolName = toolUse.name;
@@ -993,16 +1020,27 @@ const ChatInterface = ({ conversations }) => {
                             return newMessages;
                         });
 
-                        // Check if this is a write query needing confirmation
-                        if (toolName === 'query_database' && toolInput?.query) {
-                            if (isWriteAccessEnabled() && isWriteQuery(toolInput.query)) {
-                                const confirmed = await requestWriteConfirmation(toolInput.query);
+                        // Check whether this call needs confirmation. This
+                        // covers custom tools that can write, not only
+                        // query_database.
+                        if (isWriteAccessEnabled()) {
+                            const { needsConfirmation, subject } =
+                                writeConfirmationSubject(tools, toolName, toolInput);
+                            if (needsConfirmation) {
+                                const confirmed = await requestWriteConfirmation(subject);
                                 if (!confirmed) {
                                     activity[activityIndex].isError = true;
                                     activity[activityIndex].tokens = 0;
+                                    const declinedText = 'Execution was declined by the user. Do not retry this call. Ask the user how they would like to proceed.';
+                                    toolRepeatGuard.record({
+                                        name: toolName,
+                                        input: toolInput,
+                                        isError: true,
+                                        resultText: declinedText,
+                                    });
                                     toolResultMessages.push(buildToolResultMessage(
                                         toolUseId,
-                                        'Query execution was declined by the user. Do not retry this query. Ask the user how they would like to proceed.',
+                                        declinedText,
                                         true,
                                     ));
                                     continue;
@@ -1019,6 +1057,15 @@ const ChatInterface = ({ conversations }) => {
                             const resultTokens = estimateToolResultTokens(result.content);
                             activity[activityIndex].tokens = resultTokens;
                             activity[activityIndex].isError = result.isError || false;
+
+                            // Track repeated identical failures so the loop
+                            // can stop rather than retry indefinitely.
+                            toolRepeatGuard.record({
+                                name: toolName,
+                                input: toolInput,
+                                isError: Boolean(result.isError),
+                                resultText: flattenToolResultText(result.content),
+                            });
 
                             // Update thinking message with token count
                             setMessages(prev => {
@@ -1053,12 +1100,40 @@ const ChatInterface = ({ conversations }) => {
                             activity[activityIndex].tokens = estimateToolResultTokens(errorContent);
                             activity[activityIndex].isError = true;
 
+                            toolRepeatGuard.record({
+                                name: toolName,
+                                input: toolInput,
+                                isError: true,
+                                resultText: errorContent,
+                            });
+
                             toolResultMessages.push(buildToolResultMessage(
                                 toolUseId,
                                 errorContent,
                                 true,
                             ));
                         }
+                    }
+
+                    // If the same call has now failed repeatedly, stop here
+                    // and explain why, rather than sending the model back
+                    // round to repeat it.
+                    const repeatedFailure = toolRepeatGuard.getTripped();
+                    if (repeatedFailure) {
+                        pendingSaveRef.current = true;
+                        setMessages(prev => {
+                            const newMessages = prev.slice(0, -1);
+                            return [...newMessages, {
+                                role: 'assistant',
+                                content: buildRepeatedToolFailureMessage(repeatedFailure),
+                                timestamp: new Date().toISOString(),
+                                provider: llmProviders.selectedProvider,
+                                model: llmProviders.selectedModel,
+                                activity: activity,
+                                tokenUsage: usage,
+                            }];
+                        });
+                        break;
                     }
 
                     // Echo the assistant turn (text + tool_use blocks) back
@@ -1119,7 +1194,7 @@ const ChatInterface = ({ conversations }) => {
                     const thinkingMsg = newMessages[newMessages.length - 1];
                     newMessages[newMessages.length - 1] = {
                         role: 'assistant',
-                        content: `Error: ${err.message || 'Failed to send message'}`,
+                        content: `Error: ${formatChatError(err, thinkingMsg.model)}`,
                         timestamp: new Date().toISOString(),
                         provider: thinkingMsg.provider,
                         model: thinkingMsg.model,
@@ -1134,7 +1209,7 @@ const ChatInterface = ({ conversations }) => {
             setLoading(false);
             abortControllerRef.current = null;
         }
-    }, [input, loading, mcpClient, messages, sessionToken, tools, llmProviders.selectedProvider, llmProviders.selectedModel, queryHistory, forceLogout, refreshTools, fetchDatabases, isWriteAccessEnabled, requestWriteConfirmation]);
+    }, [input, loading, mcpClient, messages, sessionToken, tools, llmProviders.selectedProvider, llmProviders.selectedModel, llmProviders.loadingModels, queryHistory, forceLogout, refreshTools, fetchDatabases, isWriteAccessEnabled, requestWriteConfirmation]);
 
     // Handle request cancellation
     const handleCancel = useCallback(() => {
@@ -1173,10 +1248,10 @@ const ChatInterface = ({ conversations }) => {
         }
     }, [queryHistory]);
 
-    // Handle clear conversation
+    // Handle clear conversation. Confirmation is handled by the caller
+    // (the StatusBanner header menu shows a confirmation dialog), so this
+    // performs the clearing unconditionally.
     const handleClear = useCallback(() => {
-        if (!window.confirm('Clear conversation and start new?')) return;
-
         // Clear local state
         isLoadingRef.current = true;
         setMessages([]);
@@ -1191,6 +1266,42 @@ const ChatInterface = ({ conversations }) => {
         setTimeout(() => { isLoadingRef.current = false; }, 100);
     }, [queryHistory, conversations]);
 
+    // Export the current conversation to a Markdown file. No-op when there
+    // are no messages to export.
+    const handleSaveConversation = useCallback(() => {
+        if (messages.length === 0) return;
+        const markdown = conversationToMarkdown(messages, { showActivity, debug });
+        const filename = `chat-history-${new Date().toISOString().slice(0, 10)}.md`;
+        downloadMarkdown(markdown, filename);
+    }, [messages, showActivity, debug]);
+
+    // Publish conversation-level actions to the StatusBanner header menu.
+    //
+    // handleClear and handleSaveConversation are rebuilt on most renders,
+    // because useConversations and useQueryHistory each return a fresh object
+    // and those objects are their dependencies. Publishing them directly made
+    // this effect re-run on every render, and since the context stored a new
+    // object each time, that re-rendered every consumer and re-ran the effect:
+    // an update loop that React 19 reports as "Maximum update depth exceeded".
+    // So keep the live callbacks in refs and publish stable wrappers, leaving
+    // hasMessages as the only value that actually changes.
+    const handleClearRef = useRef(handleClear);
+    const handleSaveConversationRef = useRef(handleSaveConversation);
+    handleClearRef.current = handleClear;
+    handleSaveConversationRef.current = handleSaveConversation;
+
+    const publishedClear = useCallback(() => handleClearRef.current(), []);
+    const publishedSave = useCallback(() => handleSaveConversationRef.current(), []);
+
+    const hasMessages = messages.length > 0;
+    useEffect(() => {
+        registerActions({
+            hasMessages,
+            onSave: publishedSave,
+            onClear: publishedClear,
+        });
+    }, [hasMessages, publishedSave, publishedClear, registerActions]);
+
     // Handle prompt selection
     const handlePromptClick = useCallback((event) => {
         setPromptPopoverAnchor(event.currentTarget);
@@ -1198,7 +1309,7 @@ const ChatInterface = ({ conversations }) => {
 
     // Handle prompt execution
     const handlePromptExecute = useCallback(async (promptName, args) => {
-        if (!mcpClient || loading) return;
+        if (!mcpClient || loading || llmProviders.loadingModels) return;
 
         setExecutingPrompt(true);
 
@@ -1276,6 +1387,7 @@ const ChatInterface = ({ conversations }) => {
             let loopCount = 0;
             const activity = [];
             let rateLimitRetryCount = 0;
+            const toolRepeatGuard = createToolRepeatGuard(MAX_IDENTICAL_TOOL_FAILURES);
 
             while (loopCount < MAX_AGENTIC_LOOPS) {
                 loopCount++;
@@ -1400,7 +1512,12 @@ const ChatInterface = ({ conversations }) => {
                         }
                     }
 
-                    throw new Error(`Server error: ${errorText || streamErr.message}`);
+                    // errorText prefers the raw body, which is right for the
+                    // rate-limit pattern matching above but wrong here: it
+                    // would show the still-JSON-encoded wrapper text sseChat
+                    // falls back to instead of its cleaned message. Prefer
+                    // the clean message, as the send-message path above does.
+                    throw new Error(`Server error: ${streamErr.message || errorText}`);
                 }
 
                 // Track token usage for rate limit awareness. Proxy now
@@ -1450,6 +1567,14 @@ const ChatInterface = ({ conversations }) => {
                     // details under a `tool_use` object.
                     const toolResultMessages = [];
                     for (const toolUseBlock of toolUses) {
+                        // A batch of parallel tool_use blocks can repeat the
+                        // same failing call several times in one response;
+                        // stop issuing further calls the moment the guard
+                        // has already tripped on an earlier one this batch.
+                        if (toolRepeatGuard.getTripped()) {
+                            break;
+                        }
+
                         const toolUse = toolUseBlock.tool_use || toolUseBlock;
                         const toolUseId = toolUse.id;
                         const toolName = toolUse.name;
@@ -1481,16 +1606,27 @@ const ChatInterface = ({ conversations }) => {
                             return newMessages;
                         });
 
-                        // Check if this is a write query needing confirmation
-                        if (toolName === 'query_database' && toolInput?.query) {
-                            if (isWriteAccessEnabled() && isWriteQuery(toolInput.query)) {
-                                const confirmed = await requestWriteConfirmation(toolInput.query);
+                        // Check whether this call needs confirmation. This
+                        // covers custom tools that can write, not only
+                        // query_database.
+                        if (isWriteAccessEnabled()) {
+                            const { needsConfirmation, subject } =
+                                writeConfirmationSubject(tools, toolName, toolInput);
+                            if (needsConfirmation) {
+                                const confirmed = await requestWriteConfirmation(subject);
                                 if (!confirmed) {
                                     activity[activityIndex].isError = true;
                                     activity[activityIndex].tokens = 0;
+                                    const declinedText = 'Execution was declined by the user. Do not retry this call. Ask the user how they would like to proceed.';
+                                    toolRepeatGuard.record({
+                                        name: toolName,
+                                        input: toolInput,
+                                        isError: true,
+                                        resultText: declinedText,
+                                    });
                                     toolResultMessages.push(buildToolResultMessage(
                                         toolUseId,
-                                        'Query execution was declined by the user. Do not retry this query. Ask the user how they would like to proceed.',
+                                        declinedText,
                                         true,
                                     ));
                                     continue;
@@ -1506,6 +1642,15 @@ const ChatInterface = ({ conversations }) => {
                             const resultTokens = estimateToolResultTokens(result.content);
                             activity[activityIndex].tokens = resultTokens;
                             activity[activityIndex].isError = result.isError || false;
+
+                            // Track repeated identical failures so the loop
+                            // can stop rather than retry indefinitely.
+                            toolRepeatGuard.record({
+                                name: toolName,
+                                input: toolInput,
+                                isError: Boolean(result.isError),
+                                resultText: flattenToolResultText(result.content),
+                            });
 
                             // Update thinking message with token count
                             setMessages(prev => {
@@ -1540,12 +1685,40 @@ const ChatInterface = ({ conversations }) => {
                             activity[activityIndex].tokens = estimateToolResultTokens(errorContent);
                             activity[activityIndex].isError = true;
 
+                            toolRepeatGuard.record({
+                                name: toolName,
+                                input: toolInput,
+                                isError: true,
+                                resultText: errorContent,
+                            });
+
                             toolResultMessages.push(buildToolResultMessage(
                                 toolUseId,
                                 errorContent,
                                 true,
                             ));
                         }
+                    }
+
+                    // If the same call has now failed repeatedly, stop here
+                    // and explain why, rather than sending the model back
+                    // round to repeat it.
+                    const repeatedFailure = toolRepeatGuard.getTripped();
+                    if (repeatedFailure) {
+                        pendingSaveRef.current = true;
+                        setMessages(prev => {
+                            const newMessages = prev.slice(0, -1);
+                            return [...newMessages, {
+                                role: 'assistant',
+                                content: buildRepeatedToolFailureMessage(repeatedFailure),
+                                timestamp: new Date().toISOString(),
+                                provider: llmProviders.selectedProvider,
+                                model: llmProviders.selectedModel,
+                                activity: activity,
+                                tokenUsage: usage,
+                            }];
+                        });
+                        break;
                     }
 
                     // Echo the assistant turn into the conversation
@@ -1604,7 +1777,7 @@ const ChatInterface = ({ conversations }) => {
                     const thinkingMsg = newMessages[newMessages.length - 1];
                     newMessages[newMessages.length - 1] = {
                         role: 'assistant',
-                        content: `Error: ${err.message || 'Failed to execute prompt'}`,
+                        content: `Error: ${formatChatError(err, thinkingMsg.model, 'Failed to execute prompt')}`,
                         timestamp: new Date().toISOString(),
                         provider: thinkingMsg.provider,
                         model: thinkingMsg.model,
@@ -1620,7 +1793,7 @@ const ChatInterface = ({ conversations }) => {
             setLoading(false);
             abortControllerRef.current = null;
         }
-    }, [mcpClient, loading, messages, sessionToken, tools, llmProviders.selectedProvider, llmProviders.selectedModel, forceLogout, refreshTools, fetchDatabases, isWriteAccessEnabled, requestWriteConfirmation]);
+    }, [mcpClient, loading, messages, sessionToken, tools, llmProviders.selectedProvider, llmProviders.selectedModel, llmProviders.loadingModels, forceLogout, refreshTools, fetchDatabases, isWriteAccessEnabled, requestWriteConfirmation]);
 
     return (
         <Box
@@ -1656,13 +1829,10 @@ const ChatInterface = ({ conversations }) => {
                     onSend={handleSend}
                     onCancel={handleCancel}
                     onKeyDown={handleKeyDown}
-                    disabled={loading}
+                    disabled={loading || llmProviders.loadingModels}
                     isLoading={loading}
                     onPromptClick={handlePromptClick}
                     hasPrompts={prompts && prompts.length > 0}
-                    messages={messages}
-                    showActivity={showActivity}
-                    debug={debug}
                 />
 
                 <ProviderSelector
@@ -1680,8 +1850,6 @@ const ChatInterface = ({ conversations }) => {
                     onDebugChange={setDebug}
                     disabled={loading}
                     loadingModels={llmProviders.loadingModels}
-                    onClear={handleClear}
-                    hasMessages={messages.length > 0}
                 />
             </Paper>
 
@@ -1693,6 +1861,7 @@ const ChatInterface = ({ conversations }) => {
                 prompts={prompts}
                 onExecute={handlePromptExecute}
                 executing={executingPrompt}
+                disabled={llmProviders.loadingModels}
             />
 
             {/* Write Query Confirmation Dialog */}

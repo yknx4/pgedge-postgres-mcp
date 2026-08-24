@@ -58,6 +58,21 @@ type Config struct {
 
 	// Trace file path (for logging MCP requests/responses in JSONL format)
 	TraceFile string `yaml:"trace_file"`
+
+	// Trace metadata only (omit parameters/results from trace entries,
+	// keeping only session, token, name, duration, and error/success).
+	// A pointer, like the Builtins.Tools.* fields below, so mergeConfig
+	// can tell "the file didn't mention this" (nil) apart from "the file
+	// explicitly set it to false" (non-nil pointing to false); a plain
+	// bool can't make that distinction, since both cases parse to the
+	// zero value.
+	TraceMetadataOnly *bool `yaml:"trace_metadata_only"`
+}
+
+// IsTraceMetadataOnly reports whether metadata-only tracing is enabled,
+// defaulting to false (full detail) when unset.
+func (c *Config) IsTraceMetadataOnly() bool {
+	return c.TraceMetadataOnly != nil && *c.TraceMetadataOnly
 }
 
 // PIIConfig controls masking of PII in query_database results. Columns maps
@@ -156,10 +171,35 @@ func (c *PromptsConfig) IsPromptEnabled(promptName string) bool {
 
 // HTTPConfig holds HTTP/HTTPS server settings
 type HTTPConfig struct {
-	Enabled bool       `yaml:"enabled"`
-	Address string     `yaml:"address"`
-	TLS     TLSConfig  `yaml:"tls"`
-	Auth    AuthConfig `yaml:"auth"`
+	Enabled  bool           `yaml:"enabled"`
+	Address  string         `yaml:"address"`
+	TLS      TLSConfig      `yaml:"tls"`
+	Auth     AuthConfig     `yaml:"auth"`
+	ClientIP ClientIPConfig `yaml:"client_ip"`
+
+	// AllowedOrigins lists the web origins the server accepts in the
+	// Origin header, as scheme://host[:port]. A browser sets that header;
+	// a request without one is unaffected, so command line clients need no
+	// configuration here. Leaving this empty accepts loopback origins on
+	// any port and refuses every other origin with 403, which is what
+	// prevents a hostile page from driving a local server through DNS
+	// rebinding. A deployment published under a real hostname must name
+	// that origin here, or its own web client will be refused.
+	AllowedOrigins []string `yaml:"allowed_origins"`
+}
+
+// ClientIPConfig controls how the server decides which address a request came
+// from, for rate limiting and request logging.
+//
+// The default reads the address from the connection itself, which is correct for
+// a server that is not behind a reverse proxy and cannot be influenced by the
+// caller. Deployments behind a proxy set Source to "header" and list the proxies
+// they trust; a forwarding header is never honoured from an untrusted peer,
+// because its contents are otherwise chosen by whoever sent the request.
+type ClientIPConfig struct {
+	Source         string   `yaml:"source"`          // "socket" (the default) or "header"
+	Header         string   `yaml:"header"`          // Header read when source is "header" (default: X-Real-IP)
+	TrustedProxies []string `yaml:"trusted_proxies"` // Addresses or CIDR blocks permitted to set that header
 }
 
 // AuthConfig holds authentication settings
@@ -260,6 +300,14 @@ type NamedDatabaseConfig struct {
 	Password string `yaml:"password"` // Database password (optional, will use PGEDGE_DB_PASSWORD env var or .pgpass if not set)
 	SSLMode  string `yaml:"sslmode"`  // SSL mode: disable, require, verify-ca, verify-full (default: prefer)
 
+	// Client certificate authentication (optional; lets the server
+	// authenticate to Postgres with a client certificate instead of, or
+	// alongside, a password). SSLCert and SSLKey must be set together;
+	// SSLRootCert is independent and verifies the server's certificate.
+	SSLCert     string `yaml:"sslcert,omitempty"`     // Path to the client certificate file
+	SSLKey      string `yaml:"sslkey,omitempty"`      // Path to the client private key file
+	SSLRootCert string `yaml:"sslrootcert,omitempty"` // Path to the CA certificate used to verify the server
+
 	// Multi-host connection support (optional; overrides Host/Port when set).
 	// Each entry specifies a host:port pair. pgx/v5 tries hosts in order for failover.
 	Hosts []HostEntry `yaml:"hosts,omitempty"`
@@ -332,6 +380,15 @@ func (cfg *NamedDatabaseConfig) BuildConnectionString() string {
 	q := u.Query()
 	if cfg.SSLMode != "" {
 		q.Set("sslmode", cfg.SSLMode)
+	}
+	if cfg.SSLCert != "" {
+		q.Set("sslcert", cfg.SSLCert)
+	}
+	if cfg.SSLKey != "" {
+		q.Set("sslkey", cfg.SSLKey)
+	}
+	if cfg.SSLRootCert != "" {
+		q.Set("sslrootcert", cfg.SSLRootCert)
 	}
 	if cfg.TargetSessionAttrs != "" && len(cfg.Hosts) > 0 {
 		q.Set("target_session_attrs", cfg.TargetSessionAttrs)
@@ -432,6 +489,23 @@ func (cfg *NamedDatabaseConfig) Validate() error {
 		}
 	}
 
+	// A client certificate and its private key must be supplied together;
+	// providing only one is almost always a misconfiguration, and libpq's
+	// own error for a lone sslkey/sslcert is not always clear about why.
+	// sslrootcert carries no such pairing requirement: it verifies the
+	// server's certificate, not the client's, and is threaded through
+	// verbatim. Like libpq (and psql), pgx only consults it under the
+	// verifying sslmodes ("require" when a root cert is present,
+	// "verify-ca", and "verify-full"); under "disable", "allow", and
+	// "prefer" it is silently ignored rather than rejected, so no
+	// validation is applied here.
+	if (cfg.SSLCert != "") != (cfg.SSLKey != "") {
+		return fmt.Errorf(
+			"database %q: 'sslcert' and 'sslkey' must be set together",
+			cfg.Name,
+		)
+	}
+
 	return nil
 }
 
@@ -444,7 +518,7 @@ func (cfg *NamedDatabaseConfig) IsAllowedForLLMSwitching() bool {
 // EmbeddingConfig holds embedding generation settings
 type EmbeddingConfig struct {
 	Enabled           bool   `yaml:"enabled"`             // Whether embedding generation is enabled (default: false)
-	Provider          string `yaml:"provider"`            // "voyage", "openai", or "ollama"
+	Provider          string `yaml:"provider"`            // "voyage", "openai", "gemini", or "ollama"
 	Model             string `yaml:"model"`               // Provider-specific model name
 	VoyageAPIKey      string `yaml:"voyage_api_key"`      // API key for Voyage AI (direct - discouraged, use api_key_file or env var)
 	VoyageAPIKeyFile  string `yaml:"voyage_api_key_file"` // Path to file containing Voyage API key
@@ -452,27 +526,30 @@ type EmbeddingConfig struct {
 	OpenAIAPIKey      string `yaml:"openai_api_key"`      // API key for OpenAI (direct - discouraged, use api_key_file or env var)
 	OpenAIAPIKeyFile  string `yaml:"openai_api_key_file"` // Path to file containing OpenAI API key
 	OpenAIBaseURL     string `yaml:"openai_base_url"`     // Base URL for OpenAI API (default: https://api.openai.com/v1)
+	GeminiAPIKey      string `yaml:"gemini_api_key"`      // API key for Google Gemini (direct - discouraged, use api_key_file or env var)
+	GeminiAPIKeyFile  string `yaml:"gemini_api_key_file"` // Path to file containing Gemini API key
+	GeminiBaseURL     string `yaml:"gemini_base_url"`     // Base URL for Gemini API (default: https://generativelanguage.googleapis.com)
 	OllamaURL         string `yaml:"ollama_url"`          // URL for Ollama service (default: http://localhost:11434)
 	PerAttemptTimeout int    `yaml:"per_attempt_timeout"` // Per-attempt HTTP timeout in seconds (0 = unlimited; default: 60)
 }
 
 // LLMConfig holds LLM configuration for web client chat proxy
 type LLMConfig struct {
-	Enabled             bool    `yaml:"enabled"`                // Whether LLM proxy is enabled (default: false)
-	Provider            string  `yaml:"provider"`               // "anthropic", "openai", "ollama", or "gemini"
-	Model               string  `yaml:"model"`                  // Provider-specific model name
-	AnthropicAPIKey     string  `yaml:"anthropic_api_key"`      // API key for Anthropic (direct - discouraged, use api_key_file or env var instead)
-	AnthropicAPIKeyFile string  `yaml:"anthropic_api_key_file"` // Path to file containing Anthropic API key
-	AnthropicBaseURL    string  `yaml:"anthropic_base_url"`     // Base URL for Anthropic API (default: https://api.anthropic.com)
-	OpenAIAPIKey        string  `yaml:"openai_api_key"`         // API key for OpenAI (direct - discouraged, use api_key_file or env var instead)
-	OpenAIAPIKeyFile    string  `yaml:"openai_api_key_file"`    // Path to file containing OpenAI API key
-	OpenAIBaseURL       string  `yaml:"openai_base_url"`        // Base URL for OpenAI API (default: https://api.openai.com)
-	OllamaURL           string  `yaml:"ollama_url"`             // URL for Ollama service (default: http://localhost:11434)
-	GeminiAPIKey        string  `yaml:"gemini_api_key"`         // API key for Google Gemini (direct - discouraged, use api_key_file or env var instead)
-	GeminiAPIKeyFile    string  `yaml:"gemini_api_key_file"`    // Path to file containing Gemini API key
-	MaxTokens           int     `yaml:"max_tokens"`             // Maximum tokens for LLM response (default: 4096)
-	Temperature         float64 `yaml:"temperature"`            // Temperature for LLM sampling (default: 0.7)
-	PerAttemptTimeout   int     `yaml:"per_attempt_timeout"`    // Per-attempt HTTP timeout in seconds (0 = unlimited; default: 60)
+	Enabled             bool   `yaml:"enabled"`                // Whether LLM proxy is enabled (default: false)
+	Provider            string `yaml:"provider"`               // "anthropic", "openai", "ollama", or "gemini"
+	Model               string `yaml:"model"`                  // Provider-specific model name
+	AnthropicAPIKey     string `yaml:"anthropic_api_key"`      // API key for Anthropic (direct - discouraged, use api_key_file or env var instead)
+	AnthropicAPIKeyFile string `yaml:"anthropic_api_key_file"` // Path to file containing Anthropic API key
+	AnthropicBaseURL    string `yaml:"anthropic_base_url"`     // Base URL for Anthropic API (default: https://api.anthropic.com)
+	OpenAIAPIKey        string `yaml:"openai_api_key"`         // API key for OpenAI (direct - discouraged, use api_key_file or env var instead)
+	OpenAIAPIKeyFile    string `yaml:"openai_api_key_file"`    // Path to file containing OpenAI API key
+	OpenAIBaseURL       string `yaml:"openai_base_url"`        // Base URL for OpenAI API (default: https://api.openai.com)
+	OllamaURL           string `yaml:"ollama_url"`             // URL for Ollama service (default: http://localhost:11434)
+	GeminiAPIKey        string `yaml:"gemini_api_key"`         // API key for Google Gemini (direct - discouraged, use api_key_file or env var instead)
+	GeminiAPIKeyFile    string `yaml:"gemini_api_key_file"`    // Path to file containing Gemini API key
+	GeminiBaseURL       string `yaml:"gemini_base_url"`        // Base URL for Gemini API (default: https://generativelanguage.googleapis.com)
+	MaxTokens           int    `yaml:"max_tokens"`             // Maximum tokens for LLM response (default: 4096)
+	PerAttemptTimeout   int    `yaml:"per_attempt_timeout"`    // Per-attempt HTTP timeout in seconds (0 = unlimited; default: 60)
 }
 
 // KnowledgebaseConfig holds knowledgebase configuration
@@ -481,7 +558,7 @@ type KnowledgebaseConfig struct {
 	DatabasePath string `yaml:"database_path"` // Path to SQLite knowledgebase database
 
 	// Embedding provider configuration for KB similarity search (independent of generate_embeddings tool)
-	EmbeddingProvider          string `yaml:"embedding_provider"`            // "voyage", "openai", or "ollama"
+	EmbeddingProvider          string `yaml:"embedding_provider"`            // "voyage", "openai", "gemini", or "ollama"
 	EmbeddingModel             string `yaml:"embedding_model"`               // Provider-specific model name
 	EmbeddingVoyageAPIKey      string `yaml:"embedding_voyage_api_key"`      // API key for Voyage AI
 	EmbeddingVoyageAPIKeyFile  string `yaml:"embedding_voyage_api_key_file"` // Path to file containing Voyage API key
@@ -489,6 +566,9 @@ type KnowledgebaseConfig struct {
 	EmbeddingOpenAIAPIKey      string `yaml:"embedding_openai_api_key"`      // API key for OpenAI
 	EmbeddingOpenAIAPIKeyFile  string `yaml:"embedding_openai_api_key_file"` // Path to file containing OpenAI API key
 	EmbeddingOpenAIBaseURL     string `yaml:"embedding_openai_base_url"`     // Base URL for OpenAI API (default: https://api.openai.com/v1)
+	EmbeddingGeminiAPIKey      string `yaml:"embedding_gemini_api_key"`      // API key for Google Gemini
+	EmbeddingGeminiAPIKeyFile  string `yaml:"embedding_gemini_api_key_file"` // Path to file containing Gemini API key
+	EmbeddingGeminiBaseURL     string `yaml:"embedding_gemini_base_url"`     // Base URL for Gemini API (default: https://generativelanguage.googleapis.com)
 	EmbeddingOllamaURL         string `yaml:"embedding_ollama_url"`          // URL for Ollama service (default: http://localhost:11434)
 	EmbeddingPerAttemptTimeout int    `yaml:"embedding_per_attempt_timeout"` // Per-attempt HTTP timeout in seconds for KB embeddings (0 = unlimited; default: 60)
 }
@@ -576,6 +656,14 @@ type CLIFlags struct {
 	DBSSLMode  string
 	DBSSLSet   bool
 
+	// Client certificate authentication flags
+	DBSSLCert        string
+	DBSSLCertSet     bool
+	DBSSLKey         string
+	DBSSLKeySet      bool
+	DBSSLRootCert    string
+	DBSSLRootCertSet bool
+
 	// Multi-host database flags
 	DBHosts                 string
 	DBHostsSet              bool
@@ -589,6 +677,10 @@ type CLIFlags struct {
 	// Trace file flags
 	TraceFile    string
 	TraceFileSet bool
+
+	// Trace metadata-only flag
+	TraceMetadataOnly    bool
+	TraceMetadataOnlySet bool
 }
 
 // defaultConfig returns configuration with hard-coded defaults
@@ -610,12 +702,26 @@ func defaultConfig() *Config {
 				RateLimitWindowMinutes:         15,   // 15 minute window for rate limiting
 				RateLimitMaxAttempts:           10,   // 10 attempts per IP per window
 			},
+			ClientIP: ClientIPConfig{
+				Source:         "socket",    // Trust the connection, not the caller's headers
+				Header:         "X-Real-IP", // Only consulted when source is "header"
+				TrustedProxies: nil,         // No proxy is trusted until an operator names one
+			},
+			AllowedOrigins: nil, // Empty means loopback origins only
 		},
 		Databases: []NamedDatabaseConfig{}, // Empty by default, populated from config file
 		Embedding: EmbeddingConfig{
-			Enabled:           false,                    // Disabled by default (opt-in)
-			Provider:          "ollama",                 // Default provider
-			Model:             "nomic-embed-text",       // Default Ollama model
+			Enabled:  false,    // Disabled by default (opt-in)
+			Provider: "ollama", // Default provider
+			// Model is left empty rather than defaulted to Ollama's
+			// nomic-embed-text here. newEmbedClient applies the right
+			// default for whichever provider is actually configured
+			// (see internal/tools/embed_client.go); baking Ollama's
+			// model into the shared baseline would survive mergeConfig
+			// untouched for a config that sets provider alone, so a
+			// user switching to Gemini or Voyage without also setting a
+			// model would silently keep asking Ollama's model name.
+			Model:             "",
 			VoyageAPIKey:      "",                       // Must be provided if using Voyage AI
 			OllamaURL:         "http://localhost:11434", // Default Ollama URL
 			PerAttemptTimeout: 60,                       // Default per-attempt HTTP timeout (seconds)
@@ -628,14 +734,17 @@ func defaultConfig() *Config {
 			OpenAIAPIKey:      "",                       // Must be provided if using OpenAI
 			OllamaURL:         "http://localhost:11434", // Default Ollama URL
 			MaxTokens:         4096,                     // Default max tokens
-			Temperature:       0.7,                      // Default temperature
 			PerAttemptTimeout: 60,                       // Default per-attempt HTTP timeout (seconds)
 		},
 		Knowledgebase: KnowledgebaseConfig{
-			Enabled:                    false,                    // Disabled by default (opt-in)
-			DatabasePath:               "",                       // Must be provided if enabled
-			EmbeddingProvider:          "ollama",                 // Default provider for KB embeddings
-			EmbeddingModel:             "nomic-embed-text",       // Default Ollama model
+			Enabled:           false,    // Disabled by default (opt-in)
+			DatabasePath:      "",       // Must be provided if enabled
+			EmbeddingProvider: "ollama", // Default provider for KB embeddings
+			// See the matching comment on Embedding.Model above: left
+			// empty so newEmbedClient's own per-provider default applies
+			// rather than a stale Ollama model name surviving a config
+			// that sets embedding_provider alone.
+			EmbeddingModel:             "",
 			EmbeddingOllamaURL:         "http://localhost:11434", // Default Ollama URL
 			EmbeddingVoyageAPIKey:      "",                       // Must be provided if using Voyage
 			EmbeddingOpenAIAPIKey:      "",                       // Must be provided if using OpenAI
@@ -685,6 +794,21 @@ func expandConfigEnvironment(node *yaml.Node) error {
 	return nil
 }
 
+// llmSectionSet reports whether a configuration source says anything at all
+// about the LLM. Comparing against the zero value rather than naming
+// individual fields means a field added later is covered without anyone
+// having to remember to extend this, which is how the section came to drop
+// sources that set only a base URL or a key file.
+func llmSectionSet(c *LLMConfig) bool {
+	return *c != LLMConfig{}
+}
+
+// embeddingSectionSet reports whether a configuration source says anything at
+// all about embeddings, on the same terms as llmSectionSet.
+func embeddingSectionSet(c *EmbeddingConfig) bool {
+	return *c != EmbeddingConfig{}
+}
+
 // mergeConfig merges source config into dest, only overriding non-zero values
 func mergeConfig(dest, src *Config) {
 	// HTTP
@@ -728,14 +852,33 @@ func mergeConfig(dest, src *Config) {
 		dest.HTTP.Auth.RateLimitMaxAttempts = src.HTTP.Auth.RateLimitMaxAttempts
 	}
 
+	// Client IP resolution
+	if src.HTTP.ClientIP.Source != "" {
+		dest.HTTP.ClientIP.Source = src.HTTP.ClientIP.Source
+	}
+	if src.HTTP.ClientIP.Header != "" {
+		dest.HTTP.ClientIP.Header = src.HTTP.ClientIP.Header
+	}
+	// Replace rather than append, so a config file can narrow an inherited list
+	if len(src.HTTP.ClientIP.TrustedProxies) > 0 {
+		dest.HTTP.ClientIP.TrustedProxies = src.HTTP.ClientIP.TrustedProxies
+	}
+	if len(src.HTTP.AllowedOrigins) > 0 {
+		dest.HTTP.AllowedOrigins = src.HTTP.AllowedOrigins
+	}
+
 	// Databases - if source has databases defined, use them (replace, don't merge)
 	if len(src.Databases) > 0 {
 		dest.Databases = src.Databases
 	}
 
-	// Embedding - merge if any embedding fields are set
-	if src.Embedding.Provider != "" || src.Embedding.Enabled {
-		dest.Embedding.Enabled = src.Embedding.Enabled
+	// Embedding - merged on the same terms as the LLM section below, and
+	// for the same reason: a source setting only a key file or a base URL
+	// was being thrown away.
+	if embeddingSectionSet(&src.Embedding) {
+		if src.Embedding.Enabled {
+			dest.Embedding.Enabled = src.Embedding.Enabled
+		}
 		if src.Embedding.Provider != "" {
 			dest.Embedding.Provider = src.Embedding.Provider
 		}
@@ -760,6 +903,15 @@ func mergeConfig(dest, src *Config) {
 		if src.Embedding.OpenAIBaseURL != "" {
 			dest.Embedding.OpenAIBaseURL = src.Embedding.OpenAIBaseURL
 		}
+		if src.Embedding.GeminiAPIKey != "" {
+			dest.Embedding.GeminiAPIKey = src.Embedding.GeminiAPIKey
+		}
+		if src.Embedding.GeminiAPIKeyFile != "" {
+			dest.Embedding.GeminiAPIKeyFile = src.Embedding.GeminiAPIKeyFile
+		}
+		if src.Embedding.GeminiBaseURL != "" {
+			dest.Embedding.GeminiBaseURL = src.Embedding.GeminiBaseURL
+		}
 		if src.Embedding.OllamaURL != "" {
 			dest.Embedding.OllamaURL = src.Embedding.OllamaURL
 		}
@@ -768,9 +920,18 @@ func mergeConfig(dest, src *Config) {
 		}
 	}
 
-	// LLM - merge if any LLM fields are set
-	if src.LLM.Provider != "" || src.LLM.Enabled {
-		dest.LLM.Enabled = src.LLM.Enabled
+	// LLM - merge when the section carries anything at all. Testing only
+	// the provider and the enabled flag dropped a source that set just one
+	// subordinate field, so a configuration naming only, say, a base URL or
+	// a key file was silently discarded.
+	if llmSectionSet(&src.LLM) {
+		// A bool cannot distinguish "absent" from "false", so only a true
+		// propagates, as with every other bool in this function. Merging
+		// it unconditionally would let a source that sets nothing but a
+		// base URL switch off an LLM another source had enabled.
+		if src.LLM.Enabled {
+			dest.LLM.Enabled = src.LLM.Enabled
+		}
 		if src.LLM.Provider != "" {
 			dest.LLM.Provider = src.LLM.Provider
 		}
@@ -804,11 +965,11 @@ func mergeConfig(dest, src *Config) {
 		if src.LLM.GeminiAPIKeyFile != "" {
 			dest.LLM.GeminiAPIKeyFile = src.LLM.GeminiAPIKeyFile
 		}
+		if src.LLM.GeminiBaseURL != "" {
+			dest.LLM.GeminiBaseURL = src.LLM.GeminiBaseURL
+		}
 		if src.LLM.MaxTokens != 0 {
 			dest.LLM.MaxTokens = src.LLM.MaxTokens
-		}
-		if src.LLM.Temperature != 0 {
-			dest.LLM.Temperature = src.LLM.Temperature
 		}
 		if src.LLM.PerAttemptTimeout != 0 {
 			dest.LLM.PerAttemptTimeout = src.LLM.PerAttemptTimeout
@@ -845,6 +1006,15 @@ func mergeConfig(dest, src *Config) {
 		if src.Knowledgebase.EmbeddingOpenAIBaseURL != "" {
 			dest.Knowledgebase.EmbeddingOpenAIBaseURL = src.Knowledgebase.EmbeddingOpenAIBaseURL
 		}
+		if src.Knowledgebase.EmbeddingGeminiAPIKey != "" {
+			dest.Knowledgebase.EmbeddingGeminiAPIKey = src.Knowledgebase.EmbeddingGeminiAPIKey
+		}
+		if src.Knowledgebase.EmbeddingGeminiAPIKeyFile != "" {
+			dest.Knowledgebase.EmbeddingGeminiAPIKeyFile = src.Knowledgebase.EmbeddingGeminiAPIKeyFile
+		}
+		if src.Knowledgebase.EmbeddingGeminiBaseURL != "" {
+			dest.Knowledgebase.EmbeddingGeminiBaseURL = src.Knowledgebase.EmbeddingGeminiBaseURL
+		}
 		if src.Knowledgebase.EmbeddingOllamaURL != "" {
 			dest.Knowledgebase.EmbeddingOllamaURL = src.Knowledgebase.EmbeddingOllamaURL
 		}
@@ -871,6 +1041,11 @@ func mergeConfig(dest, src *Config) {
 	// Trace file
 	if src.TraceFile != "" {
 		dest.TraceFile = src.TraceFile
+	}
+
+	// Trace metadata only (pointer preserves an explicit false)
+	if src.TraceMetadataOnly != nil {
+		dest.TraceMetadataOnly = src.TraceMetadataOnly
 	}
 
 	// Builtins - merge individual settings (pointer fields preserve explicit false values)
@@ -928,6 +1103,50 @@ func setStringFromEnv(dest *string, key string) {
 	if val := os.Getenv(key); val != "" {
 		*dest = val
 	}
+}
+
+// setStringSliceFromEnv sets a string slice config value from a comma-separated
+// environment variable if it exists, ignoring empty entries and surrounding
+// whitespace. The variable replaces any configured list rather than adding to it.
+func setStringSliceFromEnv(dest *[]string, key string) {
+	val := os.Getenv(key)
+	if val == "" {
+		return
+	}
+
+	entries := make([]string, 0, strings.Count(val, ",")+1)
+	for _, entry := range strings.Split(val, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+	*dest = entries
+}
+
+// setAllowedOriginsFromEnv sets the allowed origins from an environment
+// variable, keeping blank entries rather than discarding them.
+//
+// setStringSliceFromEnv drops blanks, which is right for a list where a
+// stray comma means nothing, but wrong here. An origin list is validated
+// at startup precisely so a typo is reported rather than acted upon, and
+// dropping the blanks from a value such as "," would leave an empty list,
+// which is not an error but a request for the loopback-only default. The
+// operator would then be running a policy they never chose. Keeping the
+// blanks lets NewOriginPolicy refuse the value and name it.
+//
+// An absent or entirely empty variable still means "unset", so it leaves
+// the configured default alone.
+func setAllowedOriginsFromEnv(dest *[]string, key string) {
+	val := os.Getenv(key)
+	if strings.TrimSpace(val) == "" {
+		return
+	}
+
+	entries := make([]string, 0, strings.Count(val, ",")+1)
+	for _, entry := range strings.Split(val, ",") {
+		entries = append(entries, strings.TrimSpace(entry))
+	}
+	*dest = entries
 }
 
 // setStringFromEnvWithFallback sets a string config value from an environment variable,
@@ -1011,6 +1230,12 @@ func applyEnvironmentVariables(cfg *Config) {
 	setIntFromEnv(&cfg.HTTP.Auth.RateLimitWindowMinutes, "PGEDGE_AUTH_RATE_LIMIT_WINDOW_MINUTES")
 	setIntFromEnv(&cfg.HTTP.Auth.RateLimitMaxAttempts, "PGEDGE_AUTH_RATE_LIMIT_MAX_ATTEMPTS")
 
+	// Client IP resolution
+	setStringFromEnv(&cfg.HTTP.ClientIP.Source, "PGEDGE_HTTP_CLIENT_IP_SOURCE")
+	setStringFromEnv(&cfg.HTTP.ClientIP.Header, "PGEDGE_HTTP_CLIENT_IP_HEADER")
+	setStringSliceFromEnv(&cfg.HTTP.ClientIP.TrustedProxies, "PGEDGE_HTTP_CLIENT_IP_TRUSTED_PROXIES")
+	setAllowedOriginsFromEnv(&cfg.HTTP.AllowedOrigins, "PGEDGE_HTTP_ALLOWED_ORIGINS")
+
 	// Database environment variables apply to the first database in the list
 	// If no databases configured yet, create a default one from env vars
 	if len(cfg.Databases) == 0 {
@@ -1037,6 +1262,9 @@ func applyEnvironmentVariables(cfg *Config) {
 		setStringFromEnv(&cfg.Databases[0].User, "PGEDGE_DB_USER")
 		setStringFromEnv(&cfg.Databases[0].Password, "PGEDGE_DB_PASSWORD")
 		setStringFromEnv(&cfg.Databases[0].SSLMode, "PGEDGE_DB_SSLMODE")
+		setStringFromEnv(&cfg.Databases[0].SSLCert, "PGEDGE_DB_SSLCERT")
+		setStringFromEnv(&cfg.Databases[0].SSLKey, "PGEDGE_DB_SSLKEY")
+		setStringFromEnv(&cfg.Databases[0].SSLRootCert, "PGEDGE_DB_SSLROOTCERT")
 		setBoolFromEnv(&cfg.Databases[0].AllowWrites, "PGEDGE_DB_ALLOW_WRITES")
 
 		// Also support standard PostgreSQL environment variables for convenience
@@ -1057,6 +1285,15 @@ func applyEnvironmentVariables(cfg *Config) {
 		}
 		if cfg.Databases[0].SSLMode == "prefer" {
 			setStringFromEnv(&cfg.Databases[0].SSLMode, "PGSSLMODE")
+		}
+		if cfg.Databases[0].SSLCert == "" {
+			setStringFromEnv(&cfg.Databases[0].SSLCert, "PGSSLCERT")
+		}
+		if cfg.Databases[0].SSLKey == "" {
+			setStringFromEnv(&cfg.Databases[0].SSLKey, "PGSSLKEY")
+		}
+		if cfg.Databases[0].SSLRootCert == "" {
+			setStringFromEnv(&cfg.Databases[0].SSLRootCert, "PGSSLROOTCERT")
 		}
 
 		// Multi-host connection support via environment variable
@@ -1081,6 +1318,7 @@ func applyEnvironmentVariables(cfg *Config) {
 	// 1. Try environment variables first (PGEDGE_ prefixed, then standard)
 	setStringFromEnvWithFallback(&cfg.Embedding.VoyageAPIKey, "PGEDGE_VOYAGE_API_KEY", "VOYAGE_API_KEY")
 	setStringFromEnvWithFallback(&cfg.Embedding.OpenAIAPIKey, "PGEDGE_OPENAI_API_KEY", "OPENAI_API_KEY")
+	setStringFromEnvWithFallback(&cfg.Embedding.GeminiAPIKey, "PGEDGE_GEMINI_API_KEY", "GEMINI_API_KEY")
 	// 2. If env vars not set and api_key_file is specified, load from file
 	if cfg.Embedding.VoyageAPIKey == "" && cfg.Embedding.VoyageAPIKeyFile != "" {
 		if key, err := readAPIKeyFromFile(cfg.Embedding.VoyageAPIKeyFile); err == nil && key != "" {
@@ -1094,11 +1332,18 @@ func applyEnvironmentVariables(cfg *Config) {
 		}
 		// Note: errors are silently ignored - file may not exist and that's ok
 	}
-	// 3. Direct config value (if set) is already in cfg.Embedding.VoyageAPIKey/OpenAIAPIKey from mergeConfig
+	if cfg.Embedding.GeminiAPIKey == "" && cfg.Embedding.GeminiAPIKeyFile != "" {
+		if key, err := readAPIKeyFromFile(cfg.Embedding.GeminiAPIKeyFile); err == nil && key != "" {
+			cfg.Embedding.GeminiAPIKey = key
+		}
+		// Note: errors are silently ignored - file may not exist and that's ok
+	}
+	// 3. Direct config value (if set) is already in cfg.Embedding.VoyageAPIKey/OpenAIAPIKey/GeminiAPIKey from mergeConfig
 	setStringFromEnv(&cfg.Embedding.OllamaURL, "PGEDGE_OLLAMA_URL")
 	// Base URL overrides for embedding providers (useful for proxies)
 	setStringFromEnv(&cfg.Embedding.VoyageBaseURL, "PGEDGE_VOYAGE_BASE_URL")
 	setStringFromEnv(&cfg.Embedding.OpenAIBaseURL, "PGEDGE_OPENAI_EMBEDDING_BASE_URL")
+	setStringFromEnv(&cfg.Embedding.GeminiBaseURL, "PGEDGE_GEMINI_EMBEDDING_BASE_URL")
 	setIntFromEnv(&cfg.Embedding.PerAttemptTimeout, "PGEDGE_EMBEDDING_PER_ATTEMPT_TIMEOUT")
 
 	// LLM
@@ -1134,17 +1379,9 @@ func applyEnvironmentVariables(cfg *Config) {
 	// Base URL overrides for LLM providers (useful for proxies)
 	setStringFromEnv(&cfg.LLM.AnthropicBaseURL, "PGEDGE_ANTHROPIC_BASE_URL")
 	setStringFromEnv(&cfg.LLM.OpenAIBaseURL, "PGEDGE_OPENAI_BASE_URL")
+	setStringFromEnv(&cfg.LLM.GeminiBaseURL, "PGEDGE_GEMINI_BASE_URL")
 	setIntFromEnv(&cfg.LLM.MaxTokens, "PGEDGE_LLM_MAX_TOKENS")
 	setIntFromEnv(&cfg.LLM.PerAttemptTimeout, "PGEDGE_LLM_PER_ATTEMPT_TIMEOUT")
-	// Temperature is a float, but we'll handle it specially
-	if val := os.Getenv("PGEDGE_LLM_TEMPERATURE"); val != "" {
-		var floatVal float64
-		_, err := fmt.Sscanf(val, "%f", &floatVal)
-		if err == nil {
-			cfg.LLM.Temperature = floatVal
-		}
-	}
-
 	// Knowledgebase
 	setBoolFromEnv(&cfg.Knowledgebase.Enabled, "PGEDGE_KB_ENABLED")
 	setStringFromEnv(&cfg.Knowledgebase.DatabasePath, "PGEDGE_KB_DATABASE_PATH")
@@ -1154,6 +1391,7 @@ func applyEnvironmentVariables(cfg *Config) {
 	// 1. Try environment variables first (PGEDGE_ prefixed, then standard)
 	setStringFromEnvWithFallback(&cfg.Knowledgebase.EmbeddingVoyageAPIKey, "PGEDGE_KB_VOYAGE_API_KEY", "VOYAGE_API_KEY")
 	setStringFromEnvWithFallback(&cfg.Knowledgebase.EmbeddingOpenAIAPIKey, "PGEDGE_KB_OPENAI_API_KEY", "OPENAI_API_KEY")
+	setStringFromEnvWithFallback(&cfg.Knowledgebase.EmbeddingGeminiAPIKey, "PGEDGE_KB_GEMINI_API_KEY", "GEMINI_API_KEY")
 	// 2. If env vars not set and api_key_file is specified, load from file
 	if cfg.Knowledgebase.EmbeddingVoyageAPIKey == "" && cfg.Knowledgebase.EmbeddingVoyageAPIKeyFile != "" {
 		if key, err := readAPIKeyFromFile(cfg.Knowledgebase.EmbeddingVoyageAPIKeyFile); err == nil && key != "" {
@@ -1167,11 +1405,18 @@ func applyEnvironmentVariables(cfg *Config) {
 		}
 		// Note: errors are silently ignored - file may not exist and that's ok
 	}
-	// 3. Direct config value (if set) is already in cfg.Knowledgebase.EmbeddingVoyageAPIKey/EmbeddingOpenAIAPIKey from mergeConfig
+	if cfg.Knowledgebase.EmbeddingGeminiAPIKey == "" && cfg.Knowledgebase.EmbeddingGeminiAPIKeyFile != "" {
+		if key, err := readAPIKeyFromFile(cfg.Knowledgebase.EmbeddingGeminiAPIKeyFile); err == nil && key != "" {
+			cfg.Knowledgebase.EmbeddingGeminiAPIKey = key
+		}
+		// Note: errors are silently ignored - file may not exist and that's ok
+	}
+	// 3. Direct config value (if set) is already in cfg.Knowledgebase.EmbeddingVoyageAPIKey/EmbeddingOpenAIAPIKey/EmbeddingGeminiAPIKey from mergeConfig
 	setStringFromEnv(&cfg.Knowledgebase.EmbeddingOllamaURL, "PGEDGE_KB_OLLAMA_URL")
 	// Base URL overrides for KB embedding providers (useful for proxies)
 	setStringFromEnv(&cfg.Knowledgebase.EmbeddingVoyageBaseURL, "PGEDGE_KB_VOYAGE_BASE_URL")
 	setStringFromEnv(&cfg.Knowledgebase.EmbeddingOpenAIBaseURL, "PGEDGE_KB_OPENAI_BASE_URL")
+	setStringFromEnv(&cfg.Knowledgebase.EmbeddingGeminiBaseURL, "PGEDGE_KB_GEMINI_BASE_URL")
 	setIntFromEnv(&cfg.Knowledgebase.EmbeddingPerAttemptTimeout, "PGEDGE_KB_EMBEDDING_PER_ATTEMPT_TIMEOUT")
 
 	// Secret file
@@ -1188,6 +1433,9 @@ func applyEnvironmentVariables(cfg *Config) {
 
 	// PII masking
 	setBoolPtrFromEnv(&cfg.PII.Enabled, "PGEDGE_PII_ENABLED")
+
+	// Trace metadata only
+	setBoolPtrFromEnv(&cfg.TraceMetadataOnly, "PGEDGE_TRACE_METADATA_ONLY")
 
 	// Built-in tools, resources, and prompts.
 	// Useful for containerized deployments where editing the config file is awkward.
@@ -1246,7 +1494,7 @@ func applyCLIFlags(cfg *Config, flags CLIFlags) error {
 
 	// Database CLI flags apply to the first database in the list
 	// Create a default database if none exists and any DB flag is set
-	if len(cfg.Databases) == 0 && (flags.DBHostSet || flags.DBPortSet || flags.DBNameSet || flags.DBUserSet || flags.DBPassSet || flags.DBSSLSet || flags.DBHostsSet || flags.DBTargetSessionAttrsSet) {
+	if len(cfg.Databases) == 0 && (flags.DBHostSet || flags.DBPortSet || flags.DBNameSet || flags.DBUserSet || flags.DBPassSet || flags.DBSSLSet || flags.DBSSLCertSet || flags.DBSSLKeySet || flags.DBSSLRootCertSet || flags.DBHostsSet || flags.DBTargetSessionAttrsSet) {
 		cfg.Databases = []NamedDatabaseConfig{{
 			Name:                "default",
 			Host:                "localhost",
@@ -1278,6 +1526,15 @@ func applyCLIFlags(cfg *Config, flags CLIFlags) error {
 		if flags.DBSSLSet {
 			cfg.Databases[0].SSLMode = flags.DBSSLMode
 		}
+		if flags.DBSSLCertSet {
+			cfg.Databases[0].SSLCert = flags.DBSSLCert
+		}
+		if flags.DBSSLKeySet {
+			cfg.Databases[0].SSLKey = flags.DBSSLKey
+		}
+		if flags.DBSSLRootCertSet {
+			cfg.Databases[0].SSLRootCert = flags.DBSSLRootCert
+		}
 		if flags.DBHostsSet {
 			entries, err := ParseHostEntries(flags.DBHosts)
 			if err != nil {
@@ -1299,6 +1556,11 @@ func applyCLIFlags(cfg *Config, flags CLIFlags) error {
 	// Trace file
 	if flags.TraceFileSet {
 		cfg.TraceFile = flags.TraceFile
+	}
+
+	// Trace metadata only
+	if flags.TraceMetadataOnlySet {
+		cfg.TraceMetadataOnly = &flags.TraceMetadataOnly
 	}
 
 	return nil

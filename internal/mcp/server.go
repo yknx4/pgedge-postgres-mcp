@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -24,11 +25,73 @@ import (
 const (
 	ProtocolVersion = "2024-11-05"
 	ServerName      = "pgedge-postgres-mcp"
-	ServerVersion   = "1.0.0"
+	ServerVersion   = "1.1.0-beta1"
 
 	// ServerInstructions provides guidance to MCP clients about tool usage
 	ServerInstructions = "For PostgreSQL database operations, prefer the tools advertised by this server in tools/list instead of psql or other shell commands. Use the available MCP tools for schema discovery, query execution, performance analysis, row counts, and database management. These tools apply the server's connection handling, authentication, access control, and logging policies automatically."
 )
+
+// supportedProtocolVersions lists the handshake-era ("legacy") MCP protocol
+// revisions this server implements, oldest first. ProtocolVersion, the
+// server's own default and preferred revision, must be the last (newest)
+// entry; TestSupportedProtocolVersions_NewestIsProtocolVersion in
+// server_test.go enforces that invariant as more revisions are added.
+//
+// Only revisions that negotiate through the initialize handshake belong
+// here, which means 2025-11-25 and earlier. Revision 2026-07-28 removed the
+// handshake entirely: a client declares its version in per-request _meta
+// (and the MCP-Protocol-Version header over HTTP), servers must implement
+// server/discover to advertise what they support, and a version mismatch
+// returns UnsupportedProtocolVersionError rather than being settled at
+// connect time. Adding 2026-07-28 or later to this list would make
+// NegotiateProtocolVersion answer a legacy handshake with a revision that
+// has no handshake, so supporting a modern revision needs its own path
+// rather than another entry here.
+var supportedProtocolVersions = []string{
+	"2024-11-05",
+}
+
+// NegotiateProtocolVersion returns the protocol revision this server will
+// actually speak in response to a client's requested revision: the newest
+// supported revision at or below the client's request, or the oldest
+// supported revision if the request predates every revision this server
+// implements.
+//
+// Version negotiation is the server's half of the handshake: the client
+// proposes a revision and the server replies with the revision it will
+// actually use, which the client is expected to check against what it can
+// support. Echoing the client's request back unconditionally -- what this
+// function replaces -- answers with no information at all, so a client
+// requesting a revision this server does not implement proceeds believing
+// its request was honoured, and fails later against a missing capability
+// rather than at the version check meant to catch exactly this case.
+//
+// The specification's own rule is narrower: reply with the requested
+// revision if it is supported, and otherwise with a supported revision,
+// which SHOULD be the server's latest. Answering with the newest revision
+// at or below the request is a deliberately more conservative reading of
+// that SHOULD, on the grounds that a client asking for an older revision is
+// likelier to cope with something older still than with something newer
+// than it asked for. The two rules coincide exactly whilst this server
+// implements a single revision, so today the distinction is a statement of
+// intent for whoever adds the second one.
+//
+// An empty request (a client that omitted the field) gets the server's own
+// default, ProtocolVersion, rather than falling through the negotiation
+// logic below: an absent preference is not the same as a request for the
+// oldest revision.
+func NegotiateProtocolVersion(requested string) string {
+	if requested == "" {
+		return ProtocolVersion
+	}
+	best := supportedProtocolVersions[0]
+	for _, v := range supportedProtocolVersions {
+		if v <= requested {
+			best = v
+		}
+	}
+	return best
+}
 
 // ToolProvider is an interface for listing and executing tools
 type ToolProvider interface {
@@ -149,9 +212,38 @@ func (s *Server) Run() error {
 // path here corresponds to a request that requires a response — including
 // requests whose id is explicitly null.
 func (s *Server) handleRequest(req JSONRPCRequest) {
+	// A request carrying io.modelcontextprotocol/protocolVersion in its
+	// _meta is modern and validated uniformly here, including
+	// server/discover: the spec's header/negotiation rules name no
+	// exception for it, and none is needed in practice, since a client
+	// that does not yet know what to send can simply omit _meta
+	// entirely -- handleDiscover answers a request shaped that way
+	// exactly as fully as a validated modern one (see
+	// TestServerDiscover_LegacyShapedRequestAlsoWorks). A real modern
+	// client never sends "initialize" (2026-07-28 has no handshake), so
+	// this is the same check below.
+	meta, isModern := isModernRequest(req.Params)
+	if isModern {
+		if rpcErr := validateModernRequestStdio(meta); rpcErr != nil {
+			sendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+			return
+		}
+	}
+
 	switch req.Method {
 	case "initialize":
+		// "initialize" does not exist as a method in the modern era
+		// (2026-07-28 removed the handshake entirely), so a
+		// modern-shaped request naming it is treated exactly like any
+		// other method the modern era doesn't recognize: -32601, not
+		// a legacy InitializeResult.
+		if isModern {
+			sendError(req.ID, -32601, "Method not found", nil)
+			return
+		}
 		s.handleInitialize(req)
+	case "server/discover":
+		s.handleDiscover(req)
 	case "ping":
 		s.handlePing(req)
 	case "tools/list":
@@ -175,6 +267,30 @@ func (s *Server) handleRequest(req JSONRPCRequest) {
 	}
 }
 
+// buildCapabilities returns this server's capabilities object, shared by
+// the legacy initialize handshake, server/discover, and their HTTP
+// equivalents. The empty "extensions" map is always present per the
+// 2026-07-28 versioning spec's extension-negotiation convention; this
+// server implements no extensions, so it is always empty rather than
+// omitted, to distinguish "no extensions supported" from "capabilities
+// not yet reported" for a client checking the key.
+func (s *Server) buildCapabilities() map[string]interface{} {
+	capabilities := map[string]interface{}{
+		"tools":      map[string]interface{}{},
+		"extensions": map[string]interface{}{},
+	}
+
+	if s.resources != nil {
+		capabilities["resources"] = map[string]interface{}{}
+	}
+
+	if s.prompts != nil {
+		capabilities["prompts"] = map[string]interface{}{}
+	}
+
+	return capabilities
+}
+
 func (s *Server) handleInitialize(req JSONRPCRequest) {
 	paramsBytes, err := json.Marshal(req.Params)
 	if err != nil {
@@ -187,29 +303,11 @@ func (s *Server) handleInitialize(req JSONRPCRequest) {
 		return
 	}
 
-	// Accept the client's protocol version for compatibility
-	protocolVersion := params.ProtocolVersion
-	if protocolVersion == "" {
-		protocolVersion = ProtocolVersion
-	}
-
-	capabilities := map[string]interface{}{
-		"tools": map[string]interface{}{},
-	}
-
-	// Add resources capability if resource provider is set
-	if s.resources != nil {
-		capabilities["resources"] = map[string]interface{}{}
-	}
-
-	// Add prompts capability if prompt provider is set
-	if s.prompts != nil {
-		capabilities["prompts"] = map[string]interface{}{}
-	}
+	protocolVersion := NegotiateProtocolVersion(params.ProtocolVersion)
 
 	result := InitializeResult{
 		ProtocolVersion: protocolVersion,
-		Capabilities:    capabilities,
+		Capabilities:    s.buildCapabilities(),
 		ServerInfo: Implementation{
 			Name:    ServerName,
 			Version: ServerVersion,
@@ -220,12 +318,29 @@ func (s *Server) handleInitialize(req JSONRPCRequest) {
 	sendResponse(req.ID, result)
 }
 
+// handleDiscover implements server/discover (stdio transport), which
+// the 2026-07-28 revision requires every server to implement: it lets a
+// modern client learn this server's supported protocol versions,
+// capabilities, and identity without a connection-scoped handshake. See
+// modern.go for the version list and cacheableResult/responseMetaFor
+// helpers shared with every other modern result.
+func (s *Server) handleDiscover(req JSONRPCRequest) {
+	result := DiscoverResult{
+		CacheableResult:   cacheableResult(),
+		SupportedVersions: SupportedModernProtocolVersions,
+		Capabilities:      s.buildCapabilities(),
+		Meta:              responseMetaFor(),
+		Instructions:      ServerInstructions,
+	}
+	sendResponse(req.ID, result)
+}
+
 // handlePing replies with the standard empty-object result. Notifications
 // are filtered out by Run before reaching dispatch, so every ping that
 // arrives here is a request requiring a response — including one whose
 // id is explicitly null.
 func (s *Server) handlePing(req JSONRPCRequest) {
-	sendResponse(req.ID, map[string]interface{}{})
+	sendResponseFor(req, map[string]interface{}{}, false)
 }
 
 func (s *Server) handleToolsList(req JSONRPCRequest) {
@@ -237,7 +352,7 @@ func (s *Server) handleToolsList(req JSONRPCRequest) {
 		"tools": tools,
 	}
 
-	sendResponse(req.ID, result)
+	sendResponseFor(req, result, true)
 }
 
 func (s *Server) handleToolCall(req JSONRPCRequest) {
@@ -268,7 +383,7 @@ func (s *Server) handleToolCall(req JSONRPCRequest) {
 		return
 	}
 
-	sendResponse(req.ID, response)
+	sendResponseFor(req, response, false)
 }
 
 func (s *Server) handleResourcesList(req JSONRPCRequest) {
@@ -283,7 +398,7 @@ func (s *Server) handleResourcesList(req JSONRPCRequest) {
 		"resources": resources,
 	}
 
-	sendResponse(req.ID, result)
+	sendResponseFor(req, result, true)
 }
 
 func (s *Server) handleResourceRead(req JSONRPCRequest) {
@@ -313,12 +428,16 @@ func (s *Server) handleResourceRead(req JSONRPCRequest) {
 	tracing.LogResourceResult(s.stdioSessionID, "", requestID,
 		params.URI, content, err, time.Since(start))
 
+	if errors.Is(err, ErrResourceNotFound) {
+		sendError(req.ID, resourceNotFoundCode(req), "Resource not found", params.URI)
+		return
+	}
 	if err != nil {
 		sendError(req.ID, -32603, "Resource read error", err.Error())
 		return
 	}
 
-	sendResponse(req.ID, content)
+	sendResponseFor(req, content, true)
 }
 
 func (s *Server) handlePromptsList(req JSONRPCRequest) {
@@ -333,7 +452,7 @@ func (s *Server) handlePromptsList(req JSONRPCRequest) {
 		Prompts: prompts,
 	}
 
-	sendResponse(req.ID, result)
+	sendResponseFor(req, result, true)
 }
 
 func (s *Server) handlePromptsGet(req JSONRPCRequest) {
@@ -368,7 +487,7 @@ func (s *Server) handlePromptsGet(req JSONRPCRequest) {
 		return
 	}
 
-	sendResponse(req.ID, result)
+	sendResponseFor(req, result, false)
 }
 
 // ListDatabasesResponse is the response for pgedge/listDatabases
@@ -408,7 +527,7 @@ func (s *Server) handleListDatabases(req JSONRPCRequest) {
 		Current:   current,
 	}
 
-	sendResponse(req.ID, result)
+	sendResponseFor(req, result, false)
 }
 
 func (s *Server) handleSelectDatabase(req JSONRPCRequest) {
@@ -439,7 +558,7 @@ func (s *Server) handleSelectDatabase(req JSONRPCRequest) {
 			Success: false,
 			Error:   err.Error(),
 		}
-		sendResponse(req.ID, result)
+		sendResponseFor(req, result, false)
 		return
 	}
 
@@ -452,6 +571,23 @@ func (s *Server) handleSelectDatabase(req JSONRPCRequest) {
 		Message: fmt.Sprintf("Switched to database: %s", params.Name),
 	}
 
+	sendResponseFor(req, result, false)
+}
+
+// sendResponseFor sends a handler's result, wrapping it with modern
+// (2026-07-28) fields first if the originating request was modern. Every
+// stdio handler except handleInitialize and handleDiscover (which build
+// their own response shape directly, and are never subject to this
+// wrapping) calls this instead of the bare sendResponse, so the
+// modern/legacy branch lives in one place rather than in each handler.
+func sendResponseFor(req JSONRPCRequest, result interface{}, cacheable bool) {
+	if _, isModern := isModernRequest(req.Params); isModern {
+		if cacheable {
+			result = wrapModernCacheableResult(result)
+		} else {
+			result = wrapModernResult(result)
+		}
+	}
 	sendResponse(req.ID, result)
 }
 

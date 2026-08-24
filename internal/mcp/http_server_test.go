@@ -19,6 +19,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"pgedge-postgres-mcp/internal/auth"
 )
 
 func TestHandleHealthCheck(t *testing.T) {
@@ -73,6 +75,44 @@ func TestHandleHTTPRequest_MethodNotAllowed(t *testing.T) {
 
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Errorf("expected status 405, got %d", w.Code)
+	}
+	if allow := w.Header().Get("Allow"); allow != http.MethodPost {
+		t.Errorf("expected Allow header %q, got %q", http.MethodPost, allow)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("response body is not valid JSON: %v (body: %q)", err, w.Body.String())
+	}
+	if body["error"] == "" {
+		t.Error("expected non-empty error message")
+	}
+}
+
+func TestHandleHTTPRequest_OversizedBody(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	oversized := bytes.Repeat([]byte("x"), MaxRequestBodySize+1)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(oversized))
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected status 413, got %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("response body is not valid JSON: %v (body: %q)", err, w.Body.String())
+	}
+	if body["error"] == "" {
+		t.Error("expected non-empty error message")
 	}
 }
 
@@ -192,6 +232,121 @@ func TestHandleInitializeHTTP_WithProviders(t *testing.T) {
 	}
 	if _, ok := capabilities["prompts"]; !ok {
 		t.Error("expected prompts capability")
+	}
+}
+
+// TestHandleInitializeHTTP_NegotiatesProtocolVersion is the regression test
+// for issue #212 on the HTTP transport: a client requesting a revision this
+// server does not implement must get back a revision the server actually
+// speaks, not its own request echoed unchanged.
+func TestHandleInitializeHTTP_NegotiatesProtocolVersion(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	rpcReq := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "initialize",
+		Params: map[string]interface{}{
+			"protocolVersion": "2099-01-01",
+			"clientInfo": map[string]interface{}{
+				"name":    "test-client",
+				"version": "1.0.0",
+			},
+		},
+	}
+
+	body, _ := json.Marshal(rpcReq)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	var response JSONRPCResponse
+	if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if response.Error != nil {
+		t.Fatalf("unexpected error: %v", response.Error)
+	}
+
+	result, ok := response.Result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected result to be a map, got %T", response.Result)
+	}
+	if result["protocolVersion"] == "2099-01-01" {
+		t.Fatal("server echoed back an unsupported protocolVersion instead of negotiating")
+	}
+	if result["protocolVersion"] != ProtocolVersion {
+		t.Errorf("protocolVersion = %v, want %q", result["protocolVersion"], ProtocolVersion)
+	}
+}
+
+// TestHandleInitializeHTTP_MalformedProtocolVersion checks that a
+// protocolVersion of the wrong JSON type is rejected with a proper
+// JSON-RPC error, matching every other *HTTP handler in this file and
+// the stdio transport's handleInitialize -- not silently negotiated as
+// if the field had been omitted.
+func TestHandleInitializeHTTP_MalformedProtocolVersion(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	rpcReq := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "initialize",
+		Params: map[string]interface{}{
+			"protocolVersion": 12345, // wrong type: InitializeParams wants a string
+		},
+	}
+
+	body, _ := json.Marshal(rpcReq)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	var response JSONRPCResponse
+	if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if response.Error == nil {
+		t.Fatal("expected an Invalid params error, got a successful result")
+	}
+	if response.Error.Code != -32602 {
+		t.Errorf("error code = %d, want -32602", response.Error.Code)
+	}
+}
+
+// TestHandleInitializeHTTP_NilParams checks that omitting params
+// entirely -- the common case for a minimal initialize call -- still
+// succeeds and negotiates the server's default, rather than being
+// mistaken for the malformed-params case above.
+func TestHandleInitializeHTTP_NilParams(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	rpcReq := JSONRPCRequest{JSONRPC: "2.0", ID: 1, Method: "initialize"}
+
+	body, _ := json.Marshal(rpcReq)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	var response JSONRPCResponse
+	if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if response.Error != nil {
+		t.Fatalf("unexpected error for omitted params: %v", response.Error)
+	}
+	result, ok := response.Result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected result to be a map, got %T", response.Result)
+	}
+	if result["protocolVersion"] != ProtocolVersion {
+		t.Errorf("protocolVersion = %v, want %q", result["protocolVersion"], ProtocolVersion)
 	}
 }
 
@@ -1065,4 +1220,270 @@ func TestRunHTTP_NilConfig(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for nil config")
 	}
+}
+
+func TestBuildHandler_UnknownRouteReturnsJSON404(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	handler, err := server.buildHandler(&HTTPConfig{})
+	if err != nil {
+		t.Fatalf("unexpected error building handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/this-route-does-not-exist", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected status 404, got %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("response body is not valid JSON: %v (body: %q)", err, w.Body.String())
+	}
+	if body["error"] == "" {
+		t.Error("expected non-empty error message")
+	}
+}
+
+func TestBuildHandler_KnownRouteStillWorks(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	handler, err := server.buildHandler(&HTTPConfig{})
+	if err != nil {
+		t.Fatalf("unexpected error building handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected the JSON 404 catch-all to not shadow /health; got status %d", w.Code)
+	}
+}
+
+// TestBuildHandler_ClientIPResolution checks that the handler chain resolves the
+// client address once and makes it available to handlers, so that the login rate
+// limiter and the request log agree on where a request came from.
+func TestBuildHandler_ClientIPResolution(t *testing.T) {
+	resolver, err := auth.NewClientIPResolver("header", "X-Forwarded-For", []string{"192.0.2.1"})
+	if err != nil {
+		t.Fatalf("failed to build client IP resolver: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		resolver   *auth.ClientIPResolver
+		remoteAddr string
+		forwarded  string
+		want       string
+	}{
+		{
+			name:       "trusted proxy chain yields the appended client address",
+			resolver:   resolver,
+			remoteAddr: "192.0.2.1:44444",
+			forwarded:  "9.9.9.9, 198.51.100.7",
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "a direct caller cannot choose its own address",
+			resolver:   resolver,
+			remoteAddr: "203.0.113.5:44444",
+			forwarded:  "9.9.9.9",
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "no resolver configured means the connection peer is used",
+			resolver:   nil,
+			remoteAddr: "203.0.113.5:44444",
+			forwarded:  "9.9.9.9",
+			want:       "203.0.113.5",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tools := &mockToolProvider{}
+			server := NewServer(tools)
+
+			var seen string
+			handler, err := server.buildHandler(&HTTPConfig{
+				ClientIP: tt.resolver,
+				SetupHandlers: func(mux *http.ServeMux) error {
+					mux.HandleFunc("/client-ip", func(w http.ResponseWriter, r *http.Request) {
+						seen = auth.GetIPAddressFromContext(r.Context())
+					})
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("unexpected error building handler: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/client-ip", nil)
+			req.RemoteAddr = tt.remoteAddr
+			req.Header.Set("X-Forwarded-For", tt.forwarded)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			if seen != tt.want {
+				t.Errorf("resolved client address = %q, want %q", seen, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildHandler_PanicRecoveryReturnsJSON500(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	handler, err := server.buildHandler(&HTTPConfig{
+		SetupHandlers: func(mux *http.ServeMux) error {
+			mux.HandleFunc("/panic", func(w http.ResponseWriter, r *http.Request) {
+				panic("boom")
+			})
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error building handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+	w := httptest.NewRecorder()
+
+	// The handler must not panic out of ServeHTTP itself; recovery
+	// middleware should catch it and produce a JSON 500.
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected status 500, got %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("response body is not valid JSON: %v (body: %q)", err, w.Body.String())
+	}
+	if body["error"] == "" {
+		t.Error("expected non-empty error message")
+	}
+}
+
+// modernRequestBody builds a JSON-RPC request body carrying valid
+// modern _meta, for tests that need a fully validated modern request
+// without going through the full sendModernHTTPRequest integration
+// harness in test/mcp_modern_protocol_test.go.
+func modernRequestBody(t *testing.T, method string, params map[string]interface{}) []byte {
+	t.Helper()
+	if params == nil {
+		params = map[string]interface{}{}
+	}
+	params["_meta"] = map[string]interface{}{
+		"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+		"io.modelcontextprotocol/clientCapabilities": map[string]interface{}{},
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal request body: %v", err)
+	}
+	return body
+}
+
+// TestHandleHTTPRequest_PromptsNotSupported_Modern_Gets404 and its
+// database-management counterpart below cover a human review finding
+// on PR #215: the -32601 "not supported" branches for prompts and
+// database management (reached when no provider was registered -- not
+// currently possible via this server's own cmd/pgedge-pg-mcp-svr,
+// which always registers both, but a real code path for any other
+// caller of this package) must pair with HTTP 404 for a modern
+// request like every other -32601, not the usual 200.
+func TestHandleHTTPRequest_PromptsNotSupported_Modern_Gets404(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools) // no SetPromptProvider call
+
+	body := modernRequestBody(t, "prompts/list", nil)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "prompts/list")
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body: %s", w.Code, w.Body.String())
+	}
+	var resp JSONRPCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32601 {
+		t.Fatalf("error = %+v, want code -32601", resp.Error)
+	}
+}
+
+func TestHandleHTTPRequest_DatabaseManagementNotSupported_Modern_Gets404(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools) // no SetDatabaseProvider call
+
+	body := modernRequestBody(t, "pgedge/listDatabases", nil)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "pgedge/listDatabases")
+	w := httptest.NewRecorder()
+
+	server.handleHTTPRequest(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body: %s", w.Code, w.Body.String())
+	}
+	var resp JSONRPCResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32601 {
+		t.Fatalf("error = %+v, want code -32601", resp.Error)
+	}
+}
+
+func TestBuildHandler_ErrAbortHandlerNotRecovered(t *testing.T) {
+	tools := &mockToolProvider{}
+	server := NewServer(tools)
+
+	handler, err := server.buildHandler(&HTTPConfig{
+		SetupHandlers: func(mux *http.ServeMux) error {
+			mux.HandleFunc("/abort", func(w http.ResponseWriter, r *http.Request) {
+				panic(http.ErrAbortHandler)
+			})
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error building handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/abort", nil)
+	w := httptest.NewRecorder()
+
+	defer func() {
+		p := recover()
+		if p != http.ErrAbortHandler {
+			t.Errorf("expected http.ErrAbortHandler to propagate past recoveryMiddleware, got %v", p)
+		}
+	}()
+	handler.ServeHTTP(w, req)
+	t.Error("expected handler.ServeHTTP to panic with http.ErrAbortHandler")
 }

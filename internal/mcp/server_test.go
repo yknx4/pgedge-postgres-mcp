@@ -193,6 +193,110 @@ func TestServerConstants(t *testing.T) {
 	}
 }
 
+// TestSupportedProtocolVersions_NewestIsProtocolVersion enforces the
+// invariant documented on supportedProtocolVersions: ProtocolVersion, the
+// server's own default, must be its last (newest) entry. NegotiateProtocolVersion
+// relies on this to answer an empty request with the server's actual
+// newest supported revision rather than a stale one left behind when a
+// newer revision was appended.
+func TestSupportedProtocolVersions_NewestIsProtocolVersion(t *testing.T) {
+	if len(supportedProtocolVersions) == 0 {
+		t.Fatal("supportedProtocolVersions must not be empty")
+	}
+	newest := supportedProtocolVersions[len(supportedProtocolVersions)-1]
+	if newest != ProtocolVersion {
+		t.Errorf("last entry of supportedProtocolVersions = %q, want ProtocolVersion %q", newest, ProtocolVersion)
+	}
+	for i := 1; i < len(supportedProtocolVersions); i++ {
+		if supportedProtocolVersions[i-1] >= supportedProtocolVersions[i] {
+			t.Errorf("supportedProtocolVersions is not strictly ascending at index %d: %q >= %q",
+				i, supportedProtocolVersions[i-1], supportedProtocolVersions[i])
+		}
+	}
+}
+
+// firstModernProtocolVersion is the earliest MCP revision that abandoned the
+// initialize handshake in favour of per-request version metadata and
+// server/discover. Revisions from here onwards cannot be negotiated through
+// initialize at all, so they must not appear in supportedProtocolVersions.
+const firstModernProtocolVersion = "2026-07-28"
+
+// TestSupportedProtocolVersions_AreAllLegacy guards the boundary documented
+// on supportedProtocolVersions. NegotiateProtocolVersion answers the
+// initialize handshake, which revision 2026-07-28 removed, so appending a
+// modern revision to that list would have the server reply to a legacy
+// handshake with a revision that has no handshake. Supporting a modern
+// revision needs its own path, and this test fails if one is added here
+// instead.
+func TestSupportedProtocolVersions_AreAllLegacy(t *testing.T) {
+	for _, v := range supportedProtocolVersions {
+		if v >= firstModernProtocolVersion {
+			t.Errorf("supportedProtocolVersions contains %q, which is revision %q or later: "+
+				"those negotiate through per-request metadata and server/discover, not the initialize handshake",
+				v, firstModernProtocolVersion)
+		}
+	}
+}
+
+func TestNegotiateProtocolVersion(t *testing.T) {
+	tests := []struct {
+		name      string
+		requested string
+		want      string
+	}{
+		{
+			name:      "empty request gets the server's own default",
+			requested: "",
+			want:      ProtocolVersion,
+		},
+		{
+			name:      "exact match",
+			requested: ProtocolVersion,
+			want:      ProtocolVersion,
+		},
+		{
+			name:      "a revision newer than anything supported falls back to the newest supported",
+			requested: "2099-01-01",
+			want:      ProtocolVersion,
+		},
+		{
+			// Deliberately more conservative than the specification, which
+			// says a server SHOULD answer an unsupported request with its
+			// latest revision; see NegotiateProtocolVersion's comment. The
+			// two coincide whilst this server implements one revision.
+			name:      "a revision older than anything supported falls back to the oldest supported",
+			requested: "2020-01-01",
+			want:      supportedProtocolVersions[0],
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := NegotiateProtocolVersion(tt.requested)
+			if got != tt.want {
+				t.Errorf("NegotiateProtocolVersion(%q) = %q, want %q", tt.requested, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNegotiateProtocolVersion_NeverEchoesUnsupported is the regression
+// test for issue #212: the server must never claim to speak a protocol
+// revision it does not actually implement, regardless of what a client
+// asks for.
+func TestNegotiateProtocolVersion_NeverEchoesUnsupported(t *testing.T) {
+	requested := []string{"2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "not-even-a-date", ""}
+	supported := make(map[string]bool, len(supportedProtocolVersions))
+	for _, v := range supportedProtocolVersions {
+		supported[v] = true
+	}
+	for _, r := range requested {
+		got := NegotiateProtocolVersion(r)
+		if !supported[got] {
+			t.Errorf("NegotiateProtocolVersion(%q) = %q, which is not in supportedProtocolVersions", r, got)
+		}
+	}
+}
+
 func TestScannerConstants(t *testing.T) {
 	// Verify buffer size constants are reasonable
 	if ScannerInitialBufferSize <= 0 {
@@ -487,6 +591,224 @@ func TestHandlePing_Stdio_WithID(t *testing.T) {
 	}
 	if len(result) != 0 {
 		t.Errorf("expected empty object result, got %v", result)
+	}
+}
+
+// TestHandlePing_Stdio_Modern_HasResultType is the regression test for
+// a human review finding on PR #215: every other stdio handler was
+// moved onto sendResponseFor, but handlePing was left calling the bare
+// sendResponse, so a modern ping returned {} with no resultType --
+// the base specification is unconditional that every modern result
+// must carry one. Goes through handleRequest (not handlePing directly)
+// so the dispatch path -- including the modern preflight gate -- is
+// exercised too.
+func TestHandlePing_Stdio_Modern_HasResultType(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      float64(1),
+		Method:  "ping",
+		Params: map[string]interface{}{
+			"_meta": map[string]interface{}{
+				"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+				"io.modelcontextprotocol/clientCapabilities": map[string]interface{}{},
+			},
+		},
+	}
+
+	out := captureStdout(t, func() {
+		server.handleRequest(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected error in response: %v", resp.Error)
+	}
+	result, ok := resp.Result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map result, got %T", resp.Result)
+	}
+	if result["resultType"] != "complete" {
+		t.Errorf("resultType = %v, want %q -- modern ping must carry it like every other modern result", result["resultType"], "complete")
+	}
+}
+
+// TestServerDiscover_LegacyShapedRequestAlsoWorks is the regression test
+// for a self-audit finding: handleRequest once special-cased
+// server/discover, skipping modern validation for it on the theory that
+// a client probing for supported versions cannot be expected to already
+// know one. That exemption was removed because it was unnecessary: a
+// server/discover call with no _meta at all is legacy-shaped, exactly
+// like any other method, and reaches handleDiscover without any
+// validation gate applying in the first place. This drives the call
+// through handleRequest itself (not handleDiscover directly), so it
+// exercises the validation gate that was the site of the fix.
+func TestServerDiscover_LegacyShapedRequestAlsoWorks(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{JSONRPC: "2.0", ID: float64(1), Method: "server/discover"}
+
+	out := captureStdout(t, func() {
+		server.handleRequest(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected error in response: %v", resp.Error)
+	}
+	result, ok := resp.Result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map result, got %T", resp.Result)
+	}
+	if versions, ok := result["supportedVersions"].([]interface{}); !ok || len(versions) == 0 {
+		t.Errorf("supportedVersions = %v, want a non-empty list", result["supportedVersions"])
+	}
+}
+
+// TestServerDiscover_ModernRequestMissingClientCapabilities_Rejected
+// covers the other side of the same fix: a server/discover call that
+// does carry _meta.protocolVersion (so it is modern-shaped) is no longer
+// exempt from validation, and must be rejected the same way any other
+// modern method would be when it omits the required clientCapabilities
+// field.
+func TestServerDiscover_ModernRequestMissingClientCapabilities_Rejected(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      float64(1),
+		Method:  "server/discover",
+		Params: map[string]interface{}{
+			"_meta": map[string]interface{}{
+				"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+			},
+		},
+	}
+
+	out := captureStdout(t, func() {
+		server.handleRequest(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("error = %+v, want code -32602 (Invalid params)", resp.Error)
+	}
+}
+
+// TestHandleRequest_ModernInitialize_RejectedAsMethodNotFound covers a
+// CodeRabbit review finding on PR #215: "initialize" does not exist as
+// a method under the modern (2026-07-28) era, which removed the
+// handshake entirely, so a modern-shaped request naming it must be
+// rejected the same way any other method the modern era doesn't
+// recognize would be (-32601), not answered with a legacy
+// InitializeResult. Uses fully valid modern _meta (matching protocol
+// version, non-nil clientCapabilities) so the rejection is specifically
+// about the method, not an incidental preflight failure.
+func TestHandleRequest_ModernInitialize_RejectedAsMethodNotFound(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      float64(1),
+		Method:  "initialize",
+		Params: map[string]interface{}{
+			"protocolVersion": "2024-11-05",
+			"_meta": map[string]interface{}{
+				"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+				"io.modelcontextprotocol/clientCapabilities": map[string]interface{}{},
+			},
+		},
+	}
+
+	out := captureStdout(t, func() {
+		server.handleRequest(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32601 {
+		t.Fatalf("error = %+v, want code -32601 (Method not found)", resp.Error)
+	}
+}
+
+// TestHandleInitialize_Stdio_NegotiatesProtocolVersion is the regression
+// test for issue #212 on the stdio transport: a client requesting a
+// revision this server does not implement must get back a revision the
+// server actually speaks, not its own request echoed unchanged.
+func TestHandleInitialize_Stdio_NegotiatesProtocolVersion(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      float64(1),
+		Method:  "initialize",
+		Params: map[string]interface{}{
+			"protocolVersion": "2099-01-01",
+			"clientInfo":      map[string]interface{}{"name": "test-client", "version": "1.0.0"},
+		},
+	}
+
+	out := captureStdout(t, func() {
+		server.handleInitialize(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected error in response: %v", resp.Error)
+	}
+	result, ok := resp.Result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map result, got %T", resp.Result)
+	}
+	if result["protocolVersion"] == "2099-01-01" {
+		t.Fatal("server echoed back an unsupported protocolVersion instead of negotiating")
+	}
+	if result["protocolVersion"] != ProtocolVersion {
+		t.Errorf("protocolVersion = %v, want %q", result["protocolVersion"], ProtocolVersion)
+	}
+}
+
+// TestHandleInitialize_Stdio_MalformedProtocolVersion checks that a
+// protocolVersion of the wrong JSON type is rejected with a proper
+// JSON-RPC error, matching the HTTP transport's handleInitializeHTTP --
+// not silently negotiated as if the field had been omitted. This
+// behavior predates issue #212's fix and is unchanged by it; the test
+// pins it down explicitly since the equivalent HTTP behavior was added
+// as part of that fix and the two transports must stay consistent.
+func TestHandleInitialize_Stdio_MalformedProtocolVersion(t *testing.T) {
+	server := NewServer(&mockToolProvider{})
+	req := JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      float64(1),
+		Method:  "initialize",
+		Params: map[string]interface{}{
+			"protocolVersion": 12345, // wrong type: InitializeParams wants a string
+		},
+	}
+
+	out := captureStdout(t, func() {
+		server.handleInitialize(req)
+	})
+
+	var resp JSONRPCResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("failed to decode response %q: %v", out, err)
+	}
+	if resp.Error == nil {
+		t.Fatal("expected an Invalid params error, got a successful result")
+	}
+	if resp.Error.Code != -32602 {
+		t.Errorf("error code = %d, want -32602", resp.Error.Code)
 	}
 }
 

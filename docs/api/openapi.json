@@ -1,5 +1,45 @@
 {
   "components": {
+    "parameters": {
+      "AcceptHeader": {
+        "description": "The Streamable HTTP transport requires a modern (2026-07-28) client to list both application/json and text/event-stream here, because a conforming server may answer any request with either a single JSON object or a request-scoped SSE stream. This server always answers with application/json -- it implements no streaming method -- and does not inspect this header, so a request that omits it is not rejected; it is documented because a client that talks to other MCP servers must send it to remain conforming.",
+        "in": "header",
+        "name": "Accept",
+        "required": false,
+        "schema": {
+          "example": "application/json, text/event-stream",
+          "type": "string"
+        }
+      },
+      "MCPProtocolVersionHeader": {
+        "description": "Required on a modern (2026-07-28) request; omit entirely for a legacy request. Must equal the request body's _meta.io.modelcontextprotocol/protocolVersion field, or the request is rejected with 400 and a HeaderMismatch (-32020) JSON-RPC error.",
+        "in": "header",
+        "name": "MCP-Protocol-Version",
+        "required": false,
+        "schema": {
+          "example": "2026-07-28",
+          "type": "string"
+        }
+      },
+      "McpMethodHeader": {
+        "description": "Required alongside MCP-Protocol-Version on a modern request. Must equal the JSON-RPC request body's method field, or the request is rejected with 400 and a HeaderMismatch (-32020) JSON-RPC error.",
+        "in": "header",
+        "name": "Mcp-Method",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "McpNameHeader": {
+        "description": "Required on a modern tools/call, resources/read, or prompts/get request; not sent for any other method. Must equal the body's params.name (tools/call, prompts/get) or params.uri (resources/read), Base64-sentinel-encoded (\"=?base64?\u003cvalue\u003e?=\") if the raw value is not safely representable as a plain ASCII header.",
+        "in": "header",
+        "name": "Mcp-Name",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
     "schemas": {
       "ChatMessage": {
         "description": "A single chat message with a role and content.",
@@ -390,7 +430,7 @@
           },
           "version": {
             "description": "The server version.",
-            "example": "1.0.0",
+            "example": "1.1.0-beta1",
             "type": "string"
           }
         },
@@ -418,12 +458,16 @@
             "description": "The MCP method to invoke.",
             "enum": [
               "initialize",
+              "server/discover",
+              "ping",
               "tools/list",
               "tools/call",
               "resources/list",
               "resources/read",
               "prompts/list",
-              "prompts/get"
+              "prompts/get",
+              "pgedge/listDatabases",
+              "pgedge/selectDatabase"
             ],
             "type": "string"
           },
@@ -471,97 +515,175 @@
         "type": "object"
       },
       "LLMChatRequest": {
-        "description": "Request to send a chat completion to an LLM provider.",
         "properties": {
-          "debug": {
-            "default": false,
-            "description": "Whether to include debug information in the response.",
-            "type": "boolean"
+          "max_tokens": {
+            "type": "integer"
           },
           "messages": {
-            "description": "The conversation messages to send.",
             "items": {
-              "$ref": "#/components/schemas/ChatMessage"
+              "$ref": "#/components/schemas/LLMMessage"
             },
             "type": "array"
           },
           "model": {
-            "description": "The model to use for completion.",
+            "description": "Override default model",
             "type": "string"
           },
           "provider": {
-            "description": "The LLM provider to use.",
+            "description": "Override default provider",
             "type": "string"
           },
-          "tools": {
-            "description": "Optional tool definitions for function calling.",
+          "stop_sequences": {
             "items": {
-              "description": "A tool definition.",
-              "properties": {
-                "description": {
-                  "description": "A description of what the tool does.",
-                  "type": "string"
-                },
-                "inputSchema": {
-                  "description": "JSON Schema describing the tool's input parameters.",
-                  "type": "object"
-                },
-                "name": {
-                  "description": "The tool name.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "name",
-                "description",
-                "inputSchema"
-              ],
-              "type": "object"
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "temperature": {
+            "type": "number"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/LLMTool"
             },
             "type": "array"
           }
         },
         "required": [
-          "messages",
-          "provider",
-          "model"
+          "messages"
         ],
         "type": "object"
       },
       "LLMChatResponse": {
-        "description": "Response from an LLM chat completion request.",
         "properties": {
           "content": {
-            "description": "The response content blocks.",
             "items": {
-              "description": "A content block from the LLM response.",
-              "type": "object"
+              "$ref": "#/components/schemas/LLMContentBlock"
             },
             "type": "array"
           },
           "stop_reason": {
-            "description": "The reason the model stopped generating.",
+            "enum": [
+              "end_turn",
+              "max_tokens",
+              "stop_sequence",
+              "tool_use",
+              "content_filter",
+              "error"
+            ],
             "type": "string"
           },
-          "token_usage": {
-            "description": "Token usage statistics for the request.",
-            "properties": {
-              "input_tokens": {
-                "description": "Number of input tokens consumed.",
-                "type": "integer"
-              },
-              "output_tokens": {
-                "description": "Number of output tokens generated.",
-                "type": "integer"
-              }
-            },
-            "type": "object"
+          "usage": {
+            "$ref": "#/components/schemas/LLMTokenUsage"
           }
         },
         "required": [
           "content",
-          "stop_reason",
-          "token_usage"
+          "stop_reason"
+        ],
+        "type": "object"
+      },
+      "LLMContentBlock": {
+        "properties": {
+          "is_error": {
+            "description": "Populated when type=tool_result",
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tool_use": {
+            "description": "Populated when type=tool_use",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "tool_use_id": {
+            "description": "Populated when type=tool_result",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "text",
+              "image",
+              "document",
+              "tool_use",
+              "tool_result"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "LLMMessage": {
+        "properties": {
+          "content": {
+            "items": {
+              "$ref": "#/components/schemas/LLMContentBlock"
+            },
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "assistant",
+              "system",
+              "tool"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "type": "object"
+      },
+      "LLMTokenUsage": {
+        "properties": {
+          "completion_tokens": {
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "LLMTool": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "input_schema": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema"
         ],
         "type": "object"
       },
@@ -608,9 +730,9 @@
         "description": "Response listing models for an LLM provider.",
         "properties": {
           "models": {
-            "description": "The available models.",
+            "description": "The available model identifiers.",
             "items": {
-              "$ref": "#/components/schemas/ModelInfo"
+              "type": "string"
             },
             "type": "array"
           }
@@ -623,13 +745,13 @@
       "ProviderInfo": {
         "description": "Information about an LLM provider.",
         "properties": {
-          "display": {
-            "description": "A human-readable display name for the provider.",
-            "type": "string"
-          },
-          "isDefault": {
+          "default": {
             "description": "Whether this provider is the default.",
             "type": "boolean"
+          },
+          "model": {
+            "description": "The default model for this provider.",
+            "type": "string"
           },
           "name": {
             "description": "The provider identifier.",
@@ -638,16 +760,16 @@
         },
         "required": [
           "name",
-          "display",
-          "isDefault"
+          "model",
+          "default"
         ],
         "type": "object"
       },
       "ProvidersResponse": {
         "description": "Response listing available LLM providers.",
         "properties": {
-          "defaultModel": {
-            "description": "The name of the default model.",
+          "default_provider": {
+            "description": "The name of the default provider.",
             "type": "string"
           },
           "providers": {
@@ -660,7 +782,7 @@
         },
         "required": [
           "providers",
-          "defaultModel"
+          "default_provider"
         ],
         "type": "object"
       },
@@ -792,7 +914,7 @@
       "name": "PostgreSQL License"
     },
     "title": "pgEdge Postgres MCP Server API",
-    "version": "1.0.0"
+    "version": "1.1.0-beta1"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -1384,7 +1506,7 @@
         ]
       }
     },
-    "/api/llm/chat": {
+    "/api/llm/v1/chat": {
       "post": {
         "description": "Proxies a chat completion request to the specified LLM provider and model. Supports tool definitions for function calling.",
         "operationId": "llmChat",
@@ -1442,7 +1564,102 @@
         ]
       }
     },
-    "/api/llm/models": {
+    "/api/llm/v1/chat/stream": {
+      "post": {
+        "description": "Returns Server-Sent Events conforming to pgedge-go-llm-lib's SSE wire format. See https://github.com/pgEdge/pgedge-go-llm-lib for the full chunk/event schema.",
+        "operationId": "llmChatStream",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "SSE stream of chat chunks. Each data line is a JSON-encoded llm.StreamChunk; a terminator 'event: done' or 'event: error' precedes connection close."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Insufficient permissions."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Streaming chat (SSE) via the LLM proxy",
+        "tags": [
+          "LLM Proxy"
+        ]
+      }
+    },
+    "/api/llm/v1/health": {
+      "get": {
+        "operationId": "llmHealth",
+        "responses": {
+          "200": {
+            "description": "All providers healthy"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or invalid authentication token."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Insufficient permissions."
+          },
+          "503": {
+            "description": "One or more providers unhealthy"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Check provider connectivity",
+        "tags": [
+          "LLM Proxy"
+        ]
+      }
+    },
+    "/api/llm/v1/models": {
       "get": {
         "description": "Returns the models available for the specified LLM provider.",
         "operationId": "listLLMModels",
@@ -1500,9 +1717,9 @@
         ]
       }
     },
-    "/api/llm/providers": {
+    "/api/llm/v1/providers": {
       "get": {
-        "description": "Returns the available LLM providers and the default model.",
+        "description": "Returns the configured LLM providers (with each provider's default model) and the overall default provider name.",
         "operationId": "listLLMProviders",
         "responses": {
           "200": {
@@ -1616,8 +1833,22 @@
     },
     "/mcp/v1": {
       "post": {
-        "description": "Accepts a JSON-RPC 2.0 request implementing the Model Context Protocol. Supported methods include initialize, tools/list, tools/call, resources/list, resources/read, prompts/list, and prompts/get. Bearer token authentication is required when auth is enabled.",
+        "description": "Accepts a JSON-RPC 2.0 request implementing the Model Context Protocol. Supported methods are initialize, server/discover, ping, tools/list, tools/call, resources/list, resources/read, prompts/list, prompts/get, pgedge/listDatabases, and pgedge/selectDatabase. Bearer token authentication is required when auth is enabled. Two protocol revisions are served on this same endpoint: a request whose body carries _meta.io.modelcontextprotocol/protocolVersion (or, on HTTP, a present MCP-Protocol-Version header) is served under the current, stateless revision (2026-07-28), which requires the MCP-Protocol-Version, Mcp-Method, and (for tools/call, resources/read, prompts/get) Mcp-Name headers described below, and which also expects a conforming client to offer both application/json and text/event-stream in Accept; any other request is served under the original, handshake-based revision (2024-11-05), which sends none of those headers and negotiates via initialize instead. initialize itself exists only under that original revision: it is not a method the current revision recognizes.",
         "operationId": "postMCP",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/MCPProtocolVersionHeader"
+          },
+          {
+            "$ref": "#/components/parameters/McpMethodHeader"
+          },
+          {
+            "$ref": "#/components/parameters/McpNameHeader"
+          },
+          {
+            "$ref": "#/components/parameters/AcceptHeader"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1638,7 +1869,17 @@
                 }
               }
             },
-            "description": "JSON-RPC 2.0 response."
+            "description": "JSON-RPC 2.0 response. This includes a JSON-RPC-level error (for example, a tool's own argument validation failure) that is not one of the two rejections documented below."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JSONRPCResponse"
+                }
+              }
+            },
+            "description": "The request identified itself as the current (2026-07-28) revision -- via body _meta or the MCP-Protocol-Version header -- and failed validation before dispatch: a required header is missing or does not match the request body (HeaderMismatch, -32020), a required _meta field is missing (-32602), or the requested protocol version is not supported (UnsupportedProtocolVersion, -32022)."
           },
           "401": {
             "content": {
@@ -1659,6 +1900,16 @@
               }
             },
             "description": "Insufficient permissions."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JSONRPCResponse"
+                }
+              }
+            },
+            "description": "The request identified itself as the current (2026-07-28) revision and named a method that revision does not recognize (-32601, Method not found). This includes initialize, which exists only under the original (2024-11-05) revision."
           }
         },
         "security": [
