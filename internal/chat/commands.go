@@ -1,12 +1,12 @@
 /*-------------------------------------------------------------------------
-*
+ *
  * pgEdge Natural Language Agent
-*
-* Copyright (c) 2025 - 2026, pgEdge, Inc.
-* This software is released under The PostgreSQL License
-*
-*-------------------------------------------------------------------------
-*/
+ *
+ * Copyright (c) 2025 - 2026, pgEdge, Inc.
+ * This software is released under The PostgreSQL License
+ *
+ *-------------------------------------------------------------------------
+ */
 
 package chat
 
@@ -21,6 +21,8 @@ import (
 	"time"
 
 	llmlib "github.com/pgEdge/pgedge-go-llm-lib/llm"
+
+	"pgedge-postgres-mcp/internal/redact"
 )
 
 // SlashCommand represents a parsed slash command
@@ -168,7 +170,8 @@ Available Commands:
   LLM Settings:
     /list providers             List available LLM providers
     /list models                List available models for current provider
-    /set provider <name>        Set LLM provider (anthropic, openai, ollama)
+    /set provider <name>        Set LLM provider (anthropic, openai,
+                                gemini, ollama)
     /set model <name>           Set LLM model
     /show provider              Show current LLM provider
     /show model                 Show current LLM model
@@ -393,12 +396,13 @@ func (c *Client) handleSetLLMProvider(provider string) bool {
 	validProviders := map[string]bool{
 		"anthropic": true,
 		"openai":    true,
+		"gemini":    true,
 		"ollama":    true,
 	}
 
 	if !validProviders[provider] {
 		c.ui.PrintError(fmt.Sprintf("Invalid LLM provider: %s", provider))
-		c.ui.PrintSystemMessage("Valid providers: anthropic, openai, ollama")
+		c.ui.PrintSystemMessage("Valid providers: anthropic, openai, gemini, ollama")
 		return true
 	}
 
@@ -448,12 +452,20 @@ func (c *Client) handleSetLLMModel(model string) bool {
 	if err != nil {
 		// If we can't validate, warn but allow the change
 		c.ui.PrintSystemMessage(fmt.Sprintf(
-			"Warning: Could not validate model (error: %v)", err))
+			"Warning: Could not validate model (error: %s)", redact.Error(err)))
 	} else if !isModelAvailable(model, availableModels) {
 		c.ui.PrintError(fmt.Sprintf(
 			"Model '%s' not available from %s", model, c.config.LLM.Provider))
 		c.ui.PrintSystemMessage("Use /list models to see available models")
 		return true
+	} else if !isChatCapableModel(model) {
+		// The model exists but its name marks it as embedding, rerank, or
+		// similar — the same mismatch issue #255 covers for automatic
+		// selection, just reached by naming a model directly. Warn rather
+		// than block: the marker is a name guess, and the model may hold a
+		// conversation despite it.
+		c.ui.PrintSystemMessage(fmt.Sprintf(
+			"Warning: '%s' looks like it may not support chat; the next message may fail", model))
 	}
 
 	// Update config
@@ -569,7 +581,6 @@ func (c *Client) printAllSettings() {
 	fmt.Printf("  Provider:         %s\n", c.config.LLM.Provider)
 	fmt.Printf("  Model:            %s\n", c.config.LLM.Model)
 	fmt.Printf("  Max Tokens:       %d\n", c.config.LLM.MaxTokens)
-	fmt.Printf("  Temperature:      %.2f\n", c.config.LLM.Temperature)
 
 	// MCP Settings
 	fmt.Println("\nMCP:")
@@ -625,7 +636,7 @@ func (c *Client) handleListCommand(ctx context.Context, args []string) bool {
 func (c *Client) listModels(ctx context.Context) bool {
 	models, err := c.llm.ListModels(ctx)
 	if err != nil {
-		c.ui.PrintError(fmt.Sprintf("Failed to list models: %v", err))
+		c.ui.PrintError(fmt.Sprintf("Failed to list models: %s", redact.Error(err)))
 		return true
 	}
 

@@ -15,13 +15,25 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pgedge-postgres-mcp/internal/config"
+	"pgedge-postgres-mcp/internal/logging"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// setSessionReadOnlySQL applies the session-level read-only default. It is
+// applied when a pooled connection is established and re-applied when the
+// connection is released, so that a session setting cleared during one request
+// cannot leak into the next.
+const setSessionReadOnlySQL = "SET default_transaction_read_only = 'on'"
+
+// readOnlyReassertTimeout bounds the re-assertion on release. A connection
+// whose state cannot be confirmed within this window is discarded.
+const readOnlyReassertTimeout = 5 * time.Second
 
 // ConnectionInfo holds a connection pool and its metadata
 type ConnectionInfo struct {
@@ -40,6 +52,18 @@ type Client struct {
 	dbConfig       *config.NamedDatabaseConfig // database configuration for pool settings
 	closed         bool                        // true after Close() has been called
 	mu             sync.RWMutex
+
+	// metadataReloads holds the in-flight metadata reload per connection
+	// string, so that a burst of callers arriving after metadata_ttl
+	// expires shares one catalog query rather than issuing one each.
+	// Guarded by mu. See EnsureMetadataFor.
+	metadataReloads map[string]*metadataReload
+
+	// metadataLoadAttempts counts calls into LoadMetadataFor, successful
+	// or not. It exists so that tests can assert reloads were coalesced
+	// rather than merely assume it; nothing in the server's behaviour
+	// depends on it.
+	metadataLoadAttempts atomic.Uint64
 }
 
 // NewClient creates a new database client with optional database configuration
@@ -183,8 +207,36 @@ func (c *Client) ConnectTo(connStr string) error {
 	// parameters that connection poolers like PgBouncer and HAProxy do not support.
 	if c.dbConfig == nil || !c.dbConfig.AllowWrites {
 		poolConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-			_, err := conn.Exec(ctx, "SET default_transaction_read_only = 'on'")
+			_, err := conn.Exec(ctx, setSessionReadOnlySQL)
 			return err
+		}
+
+		// Applying the setting once at connect time is not enough on its own,
+		// because it is a session setting on a connection that outlives the
+		// request that created it. RESET ALL and DISCARD ALL both clear it,
+		// and a connection returned to the pool in that state would be handed
+		// to the next caller, and the next token, still writable. Re-assert it
+		// on release, and discard the connection if that fails rather than
+		// pooling one whose state cannot be confirmed.
+		//
+		// AfterRelease runs on a goroutine and the connection is not returned
+		// to the idle pool until it returns, so this costs a round trip off
+		// the request path rather than on it.
+		poolConfig.AfterRelease = func(conn *pgx.Conn) bool {
+			ctx, cancel := context.WithTimeout(context.Background(), readOnlyReassertTimeout)
+			defer cancel()
+
+			if _, err := conn.Exec(ctx, setSessionReadOnlySQL); err != nil {
+				// Reported through internal/logging rather than this
+				// package's logger, which is silent unless
+				// PGEDGE_DB_LOG_LEVEL is set.
+				logging.Warn("read_only_session_reassert_failed",
+					"error", err.Error(),
+					"action", "connection discarded",
+				)
+				return false
+			}
+			return true
 		}
 	}
 
@@ -288,6 +340,75 @@ func (c *Client) PIIConfig() *config.PIIConfig {
 	return c.dbConfig.PII
 }
 
+// DisplayName returns the operator-configured display name for this
+// client's database (config.NamedDatabaseConfig.Name), for use in any
+// user-facing string. It deliberately never returns the raw host/port: an
+// internal-only address (a Kubernetes pod IP, a private VPC host) that the
+// caller cannot reach is not useful information and only exposes
+// infrastructure detail (issue #187).
+//
+// Falls back to a password-masked connection string when no name is
+// configured, e.g. a bare client built without a NamedDatabaseConfig.
+func (c *Client) DisplayName() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.dbConfig != nil && c.dbConfig.Name != "" {
+		return c.dbConfig.Name
+	}
+	return SanitizeConnStr(c.defaultConnStr)
+}
+
+// ConfiguredHost returns the operator-configured host for this client's
+// database (the first entry of Hosts when multi-host failover is
+// configured, matching the same backward-compatibility rule used by
+// GET /api/databases), defaulting to "localhost" when a single-host config
+// omits it (matching NamedDatabaseConfig.Host's documented default), or
+// "unix socket" if no config is set.
+//
+// This is deliberately the value the operator wrote in the config file,
+// never a live-resolved server address such as inet_server_addr(): the
+// latter can report an internal-only address (a container or pod IP) that
+// differs from, and may be unreachable via, the host the operator actually
+// configured (issue #187).
+func (c *Client) ConfiguredHost() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.dbConfig == nil {
+		return "unix socket"
+	}
+	if len(c.dbConfig.Hosts) > 0 {
+		// Validate rejects empty entries in Hosts, so no default needed here.
+		return c.dbConfig.Hosts[0].Host
+	}
+	if c.dbConfig.Host == "" {
+		return "localhost"
+	}
+	return c.dbConfig.Host
+}
+
+// ConfiguredPort returns the operator-configured port for this client's
+// database (the first entry of Hosts when multi-host failover is
+// configured), defaulting to 5432 when unset to match
+// NamedDatabaseConfig.BuildConnectionString's default. Returns 0 if no
+// config is set.
+func (c *Client) ConfiguredPort() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.dbConfig == nil {
+		return 0
+	}
+	if len(c.dbConfig.Hosts) > 0 {
+		if c.dbConfig.Hosts[0].Port == 0 {
+			return 5432
+		}
+		return c.dbConfig.Hosts[0].Port
+	}
+	if c.dbConfig.Port == 0 {
+		return 5432
+	}
+	return c.dbConfig.Port
+}
+
 // Close closes all database connections
 func (c *Client) Close() {
 	c.mu.Lock()
@@ -301,6 +422,7 @@ func (c *Client) Close() {
 		}
 	}
 	c.connections = make(map[string]*ConnectionInfo)
+	c.metadataReloads = nil
 }
 
 // IsClosed returns whether this client has been closed
@@ -329,6 +451,7 @@ func (c *Client) LoadMetadata() error {
 //  4. Atomically swap the result in under the client's lock and log.
 func (c *Client) LoadMetadataFor(connStr string) error {
 	startTime := time.Now()
+	c.metadataLoadAttempts.Add(1)
 
 	c.mu.RLock()
 	conn, exists := c.connections[connStr]
@@ -456,6 +579,103 @@ func (c *Client) IsMetadataLoadedFor(connStr string) bool {
 	}
 
 	return time.Since(conn.MetadataLoadedAt) <= ttl
+}
+
+// EnsureMetadata guarantees that valid, non-stale metadata is available
+// for the default connection, reloading it when the configured
+// metadata_ttl has expired. It returns nil when metadata is already
+// valid or the reload succeeded, and the reload error otherwise.
+//
+// Callers that merely need to know whether the database is ready should
+// use this rather than IsMetadataLoaded: a false from the latter means
+// "no valid metadata right now", which covers both a connection that
+// has never loaded any and one whose metadata has simply aged past the
+// TTL. Treating the second case as a failure reports the database as
+// unavailable when nothing is wrong with it.
+func (c *Client) EnsureMetadata() error {
+	return c.EnsureMetadataFor(c.GetDefaultConnection())
+}
+
+// EnsureMetadataFor is EnsureMetadata for a specific connection.
+//
+// At most one reload per connection is in flight at a time, and callers
+// that arrive whilst one is running wait for it and share its outcome
+// rather than starting their own. Without that, every caller in a burst
+// arriving after the TTL expires passes the freshness check before any of
+// them has refreshed MetadataLoadedAt, and each then runs its own catalog
+// query; the status banner's periodic refresh of several resources makes
+// such bursts routine rather than hypothetical. Sharing the outcome
+// matters most when the reload fails: a serialised retry per caller would
+// queue one connect timeout each, so twenty callers could hold the path
+// open for twenty timeouts rather than one.
+//
+// The in-flight record is discarded once the attempt finishes, so a
+// failure is not cached: the next caller to arrive starts a fresh
+// attempt. Note that a metadata_ttl of 0 means "always refresh", so
+// sequential callers each reload in that configuration; only genuinely
+// concurrent ones are coalesced.
+func (c *Client) EnsureMetadataFor(connStr string) error {
+	if c.IsMetadataLoadedFor(connStr) {
+		return nil
+	}
+
+	reload, leader := c.joinMetadataReload(connStr)
+	if !leader {
+		<-reload.done
+		return reload.err
+	}
+
+	// Another caller may have reloaded in the window between the check
+	// above and this one becoming the leader, in which case there is
+	// nothing left to do.
+	if !c.IsMetadataLoadedFor(connStr) {
+		reload.err = c.LoadMetadataFor(connStr)
+	}
+	c.finishMetadataReload(connStr, reload)
+
+	return reload.err
+}
+
+// metadataReload is one in-flight metadata reload. done is closed when
+// the attempt finishes, after which err holds its outcome and is safe to
+// read; the close is what publishes the write.
+type metadataReload struct {
+	done chan struct{}
+	err  error
+}
+
+// joinMetadataReload returns the in-flight reload for connStr, reporting
+// whether the caller is the leader and so responsible for performing it.
+// A caller that is not the leader must wait on the returned record rather
+// than reload anything itself.
+func (c *Client) joinMetadataReload(connStr string) (*metadataReload, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.metadataReloads == nil {
+		c.metadataReloads = make(map[string]*metadataReload)
+	}
+	if r, exists := c.metadataReloads[connStr]; exists {
+		return r, false
+	}
+	r := &metadataReload{done: make(chan struct{})}
+	c.metadataReloads[connStr] = r
+	return r, true
+}
+
+// finishMetadataReload publishes the leader's outcome to any waiters. The
+// record is removed from the map before the waiters are released, so a
+// caller arriving afterwards starts a fresh attempt instead of joining
+// one that has already finished.
+func (c *Client) finishMetadataReload(connStr string, r *metadataReload) {
+	c.mu.Lock()
+	// Close() clears the map wholesale, so only remove our own record.
+	if current, exists := c.metadataReloads[connStr]; exists && current == r {
+		delete(c.metadataReloads, connStr)
+	}
+	c.mu.Unlock()
+
+	close(r.done)
 }
 
 // GetPool returns the connection pool for the default connection

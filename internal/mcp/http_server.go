@@ -15,29 +15,86 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
 	"pgedge-postgres-mcp/internal/auth"
+	"pgedge-postgres-mcp/internal/httperror"
 	"pgedge-postgres-mcp/internal/tracing"
 )
 
 // HTTPConfig holds configuration for HTTP/HTTPS server mode
 type HTTPConfig struct {
-	Addr          string                         // Server address (e.g., ":8080")
-	TLSEnable     bool                           // Enable HTTPS
-	CertFile      string                         // Path to TLS certificate file
-	KeyFile       string                         // Path to TLS key file
-	ChainFile     string                         // Optional path to certificate chain file
-	AuthEnabled   bool                           // Enable API token authentication
-	TokenStore    *auth.TokenStore               // Token store for authentication
-	UserStore     *auth.UserStore                // User store for session token authentication
-	SetupHandlers func(mux *http.ServeMux) error // Optional callback to add custom handlers before auth middleware
-	Debug         bool                           // Enable debug logging
+	Addr           string                         // Server address (e.g., ":8080")
+	TLSEnable      bool                           // Enable HTTPS
+	CertFile       string                         // Path to TLS certificate file
+	KeyFile        string                         // Path to TLS key file
+	ChainFile      string                         // Optional path to certificate chain file
+	AuthEnabled    bool                           // Enable API token authentication
+	TokenStore     *auth.TokenStore               // Token store for authentication
+	UserStore      *auth.UserStore                // User store for session token authentication
+	ClientIP       *auth.ClientIPResolver         // Resolves the client address; nil means socket only
+	AllowedOrigins []string                       // Origins accepted in the Origin header; empty means loopback only
+	SetupHandlers  func(mux *http.ServeMux) error // Optional callback to add custom handlers before auth middleware
+	Debug          bool                           // Enable debug logging
+}
+
+// buildHandler assembles the full mux and middleware chain used in HTTP
+// mode. Split out from RunHTTP so the complete chain (including the
+// JSON 404 catch-all and panic recovery) can be exercised directly in
+// tests without binding a real listener.
+func (s *Server) buildHandler(config *HTTPConfig) (http.Handler, error) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp/v1", s.handleHTTPRequest)
+	mux.HandleFunc("/health", s.handleHealthCheck)
+
+	// Call custom handler setup if provided (allows main.go to add LLM proxy endpoints)
+	if config.SetupHandlers != nil {
+		if err := config.SetupHandlers(mux); err != nil {
+			return nil, fmt.Errorf("failed to setup custom handlers: %w", err)
+		}
+	}
+
+	// Catch-all for any path not matched above. http.ServeMux has no
+	// NotFoundHandler hook, so registering "/" (the least-specific
+	// pattern) is the standard way to intercept unmatched routes; it
+	// only fires when nothing more specific matched.
+	mux.HandleFunc("/", jsonNotFoundHandler)
+
+	// Wrap with auth middleware if enabled
+	var handler http.Handler = mux
+	if config.AuthEnabled {
+		handler = auth.AuthMiddleware(config.TokenStore, config.UserStore, true)(handler)
+	}
+
+	// Validate the Origin header ahead of authentication, so a request
+	// from an unexpected origin is turned away before any credential is
+	// examined. Wrapping the whole mux rather than the MCP handler alone
+	// covers /health and the LLM proxy routes as well.
+	originPolicy, err := NewOriginPolicy(config.AllowedOrigins)
+	if err != nil {
+		return nil, fmt.Errorf("invalid allowed origins: %w", err)
+	}
+	handler = originValidationMiddleware(originPolicy)(handler)
+
+	// Wrap with security headers middleware
+	handler = securityHeadersMiddleware(config.TLSEnable)(handler)
+
+	// Resolve the client address once, outside authentication, so that the rate
+	// limiter and the request log attribute a request to the same address
+	handler = auth.ClientIPMiddleware(config.ClientIP)(handler)
+
+	// Wrap with panic recovery so a handler panic always yields a JSON
+	// 500 response instead of an abruptly closed connection with no body.
+	handler = recoveryMiddleware(handler)
+
+	return handler, nil
 }
 
 // RunHTTP starts the MCP server in HTTP/HTTPS mode
@@ -49,31 +106,23 @@ func (s *Server) RunHTTP(config *HTTPConfig) error {
 	// Store debug flag for use in handlers
 	s.debug = config.Debug
 
-	// Create HTTP handler
-	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp/v1", s.handleHTTPRequest)
-	mux.HandleFunc("/health", s.handleHealthCheck)
-
-	// Call custom handler setup if provided (allows main.go to add LLM proxy endpoints)
-	if config.SetupHandlers != nil {
-		if err := config.SetupHandlers(mux); err != nil {
-			return fmt.Errorf("failed to setup custom handlers: %w", err)
-		}
+	handler, err := s.buildHandler(config)
+	if err != nil {
+		return err
 	}
-
-	// Wrap with auth middleware if enabled
-	var handler http.Handler = mux
-	if config.AuthEnabled {
-		handler = auth.AuthMiddleware(config.TokenStore, config.UserStore, true)(handler)
-	}
-
-	// Wrap with security headers middleware
-	handler = securityHeadersMiddleware(config.TLSEnable)(handler)
 
 	// Configure server
 	httpServer := &http.Server{
 		Addr:    config.Addr,
 		Handler: handler,
+
+		// Guard against slow-header and slow-body attacks (e.g.
+		// Slowloris): these fire before a request ever reaches a
+		// handler, so the connection is simply closed - there is no
+		// application-level body to write at this point.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// Start server with or without TLS
@@ -128,6 +177,38 @@ func (s *Server) loadTLSConfig(config *HTTPConfig) (*tls.Config, error) {
 	return tlsConfig, nil
 }
 
+// jsonNotFoundHandler responds to any request that didn't match a more
+// specific registered route with a JSON 404, instead of net/http's
+// default plaintext "404 page not found".
+func jsonNotFoundHandler(w http.ResponseWriter, r *http.Request) {
+	httperror.Write(w, http.StatusNotFound, "Not found")
+}
+
+// recoveryMiddleware recovers from a panic anywhere in the wrapped
+// handler chain and responds with a JSON 500 instead of leaving the
+// client with an abruptly closed connection and no body at all. The
+// stack trace is logged the same way an unrecovered panic would be.
+func recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if p := recover(); p != nil {
+				// http.ErrAbortHandler is a sentinel panic value net/http
+				// itself treats specially: it silently aborts the
+				// response with no logging and no body. Preserve that
+				// behavior by re-panicking so the stdlib's own handling
+				// takes over instead of writing a JSON error for it.
+				if p == http.ErrAbortHandler {
+					panic(p)
+				}
+				fmt.Fprintf(os.Stderr, "PANIC serving %s %s: %v\n%s\n",
+					r.Method, r.URL.Path, p, debug.Stack())
+				httperror.Write(w, http.StatusInternalServerError, "Internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // securityHeadersMiddleware adds standard HTTP security headers to all
 // responses to mitigate clickjacking, MIME-type confusion, and XSS.
 // It also adds the RFC 8631 Link header on /api/* paths for API
@@ -159,13 +240,20 @@ const MaxRequestBodySize = 10 * 1024 * 1024
 func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 	// Only accept POST requests
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", http.MethodPost)
+		httperror.Write(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
-	// Extract IP address and add to context
-	ipAddress := auth.ExtractIPAddress(r)
-	ctx := context.WithValue(r.Context(), auth.IPAddressContextKey, ipAddress)
+	// The client address is resolved by ClientIPMiddleware; fall back to the
+	// connection's peer for callers that invoke this handler directly, such as
+	// tests that bypass the middleware chain
+	ctx := r.Context()
+	ipAddress := auth.GetIPAddressFromContext(ctx)
+	if ipAddress == "" {
+		ipAddress = auth.ExtractIPAddress(r)
+		ctx = context.WithValue(ctx, auth.IPAddressContextKey, ipAddress)
+	}
 
 	// Limit request body size to prevent memory exhaustion attacks
 	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodySize)
@@ -173,7 +261,12 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 	// Read request body
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			httperror.Write(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
+		httperror.Write(w, http.StatusBadRequest, "Failed to read request body")
 		return
 	}
 	defer func() {
@@ -237,11 +330,55 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Handle the request and capture the response (pass context with IP address)
-	response := s.handleRequestHTTP(ctx, req)
+	// A request carrying io.modelcontextprotocol/protocolVersion in its
+	// _meta -- or, on this transport, just an MCP-Protocol-Version
+	// header, which no pre-2025-06-18 client ever sends -- is modern
+	// (2026-07-28, stateless per-request negotiation); a request with
+	// neither, including every initialize handshake, is legacy and
+	// reaches handleRequestHTTP exactly as before this server added
+	// modern support. See isModernHTTP in modern.go.
+	//
+	// preflightRejected distinguishes a rejection at this stage (header
+	// mismatch, missing required _meta field, unsupported version) from
+	// one a handler itself produces after dispatch: every preflight
+	// rejection is spec-mandated HTTP 400 for a modern request, while a
+	// handler's own -32602 (e.g. a tool call's own argument validation)
+	// keeps this server's existing HTTP 200 convention. Both can carry
+	// the same JSON-RPC code, so the code alone cannot distinguish them.
+	meta, isModern := isModernHTTP(r, req.Params)
+	var response JSONRPCResponse
+	preflightRejected := false
+	if isModern {
+		if rpcErr := validateModernRequestHTTP(r, req, meta); rpcErr != nil {
+			response = JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}
+			preflightRejected = true
+		}
+	}
+	if !preflightRejected {
+		response = s.handleRequestHTTP(ctx, req)
+		if isModern && response.Error == nil {
+			response.Result = wrapModernResultForMethod(req.Method, response.Result)
+		}
+	}
+
+	// A modern request answered with -32601 (Method not found) gets
+	// 404, not the usual 200: the transport spec is explicit that this
+	// pairing is what lets a client tell a modern server that simply
+	// doesn't implement a method apart from a legacy HTTP+SSE server
+	// that doesn't host this endpoint at all (both could otherwise
+	// produce a bare 404). This is a handler-level rejection like any
+	// other -32601, not a preflight one, so it is checked independently
+	// of preflightRejected.
+	statusCode := http.StatusOK
+	switch {
+	case isModern && preflightRejected:
+		statusCode = http.StatusBadRequest
+	case isModern && response.Error != nil && response.Error.Code == -32601:
+		statusCode = http.StatusNotFound
+	}
 
 	tracing.LogHTTPResponse(sessionID, tokenHash, requestID,
-		r.Method, "/mcp/v1", http.StatusOK, nil,
+		r.Method, "/mcp/v1", statusCode, nil,
 		time.Since(httpStart))
 
 	// Debug logging: log outgoing response
@@ -253,7 +390,7 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Send response
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(statusCode)
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: Failed to encode response: %v\n", err)
@@ -269,7 +406,18 @@ func (s *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSONRPCResponse {
 	switch req.Method {
 	case "initialize":
+		// "initialize" does not exist as a method in the modern era
+		// (2026-07-28 removed the handshake entirely), so a
+		// modern-shaped request naming it is treated exactly like any
+		// other method the modern era doesn't recognize: -32601, not
+		// a legacy InitializeResult. See the stdio equivalent in
+		// handleRequest (server.go) for the same reasoning.
+		if _, isModern := isModernRequest(req.Params); isModern {
+			return createErrorResponse(req.ID, -32601, "Method not found", nil)
+		}
 		return s.handleInitializeHTTP(req)
+	case "server/discover":
+		return s.handleDiscoverHTTP(req)
 	case "ping":
 		return JSONRPCResponse{
 			JSONRPC: "2.0",
@@ -300,23 +448,18 @@ func (s *Server) handleRequestHTTP(ctx context.Context, req JSONRPCRequest) JSON
 // HTTP-specific handlers that return responses instead of sending them
 
 func (s *Server) handleInitializeHTTP(req JSONRPCRequest) JSONRPCResponse {
-	capabilities := map[string]interface{}{
-		"tools": map[string]interface{}{},
+	var params InitializeParams
+	paramsJSON, err := json.Marshal(req.Params)
+	if err != nil {
+		return createErrorResponse(req.ID, -32602, "Invalid params", err.Error())
 	}
-
-	// Add resources capability if resource provider is set
-	if s.resources != nil {
-		capabilities["resources"] = map[string]interface{}{}
-	}
-
-	// Add prompts capability if prompt provider is set
-	if s.prompts != nil {
-		capabilities["prompts"] = map[string]interface{}{}
+	if err := json.Unmarshal(paramsJSON, &params); err != nil {
+		return createErrorResponse(req.ID, -32602, "Invalid params", err.Error())
 	}
 
 	result := InitializeResult{
-		ProtocolVersion: ProtocolVersion,
-		Capabilities:    capabilities,
+		ProtocolVersion: NegotiateProtocolVersion(params.ProtocolVersion),
+		Capabilities:    s.buildCapabilities(),
 		ServerInfo: Implementation{
 			Name:    ServerName,
 			Version: ServerVersion,
@@ -324,6 +467,23 @@ func (s *Server) handleInitializeHTTP(req JSONRPCRequest) JSONRPCResponse {
 		Instructions: ServerInstructions,
 	}
 
+	return JSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+	}
+}
+
+// handleDiscoverHTTP implements server/discover over HTTP; see
+// handleDiscover (server.go) for the stdio equivalent and rationale.
+func (s *Server) handleDiscoverHTTP(req JSONRPCRequest) JSONRPCResponse {
+	result := DiscoverResult{
+		CacheableResult:   cacheableResult(),
+		SupportedVersions: SupportedModernProtocolVersions,
+		Capabilities:      s.buildCapabilities(),
+		Meta:              responseMetaFor(),
+		Instructions:      ServerInstructions,
+	}
 	return JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -424,6 +584,9 @@ func (s *Server) handleResourceReadHTTP(ctx context.Context, req JSONRPCRequest)
 	tracing.LogResourceResult(sessionID, tokenHash, resRequestID,
 		params.URI, content, err, time.Since(start))
 
+	if errors.Is(err, ErrResourceNotFound) {
+		return createErrorResponse(req.ID, resourceNotFoundCode(req), "Resource not found", params.URI)
+	}
 	if err != nil {
 		return createErrorResponse(req.ID, -32603, "Failed to read resource", err.Error())
 	}

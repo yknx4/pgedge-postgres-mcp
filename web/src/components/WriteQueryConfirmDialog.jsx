@@ -42,12 +42,14 @@ const WriteQueryConfirmDialog = ({
             maxWidth="sm"
             fullWidth
             aria-labelledby="write-query-confirm-dialog-title"
-            PaperProps={{
-                sx: {
-                    bgcolor: isDark ? '#1E293B' : '#FFFFFF',
-                    border: '1px solid',
-                    borderColor: isDark ? '#334155' : '#E5E7EB',
-                    borderRadius: 1,
+            slotProps={{
+                paper: {
+                    sx: {
+                        bgcolor: isDark ? '#1E293B' : '#FFFFFF',
+                        border: '1px solid',
+                        borderColor: isDark ? '#334155' : '#E5E7EB',
+                        borderRadius: 1,
+                    },
                 },
             }}
         >
@@ -59,7 +61,7 @@ const WriteQueryConfirmDialog = ({
                         component="span"
                         sx={{ color: isDark ? '#F1F5F9' : '#1F2937' }}
                     >
-                        Confirm Write Query
+                        Confirm Write Operation
                     </Typography>
                 </Box>
             </DialogTitle>
@@ -72,7 +74,7 @@ const WriteQueryConfirmDialog = ({
                         mb: 2,
                     }}
                 >
-                    The following query will modify data:
+                    The following operation can modify data:
                 </Typography>
                 <Box
                     sx={{

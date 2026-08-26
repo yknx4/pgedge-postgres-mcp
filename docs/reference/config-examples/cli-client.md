@@ -16,12 +16,15 @@ The chat client supports the following environment variables (in order of preced
 
 ### LLM Configuration
 
-- `PGEDGE_LLM_PROVIDER`: LLM provider (`anthropic`, `openai`, or `ollama`)
+- `PGEDGE_LLM_PROVIDER`: LLM provider (`anthropic`, `openai`, `gemini`, or
+  `ollama`)
 - `PGEDGE_LLM_MODEL`: Model to use
 - `PGEDGE_ANTHROPIC_API_KEY`: Anthropic API key
 - `PGEDGE_ANTHROPIC_BASE_URL`: Custom Anthropic API base URL (for proxies)
 - `PGEDGE_OPENAI_API_KEY`: OpenAI API key
 - `PGEDGE_OPENAI_BASE_URL`: Custom OpenAI API base URL (for proxies)
+- `PGEDGE_GEMINI_API_KEY`: Google Gemini API key
+- `PGEDGE_GEMINI_BASE_URL`: Custom Gemini API base URL (for proxies)
 - `PGEDGE_OLLAMA_URL`: Ollama server URL
 
 ### Command Line Flags
@@ -39,6 +42,28 @@ All configuration options can be overridden with command line flags:
     -llm-model claude-opus-4-20250514 \
     -anthropic-api-key your-anthropic-key \
     -no-color
+```
+
+Each API-key provider's key can be given directly or read from a file, and
+either flag overrides the environment variable and the configuration file.
+Where both flags are given, the direct key takes precedence, and a key file
+named on the command line that cannot be read, or that holds nothing, is an
+error:
+
+```bash
+./bin/pgedge-nla-cli \
+    -llm-provider gemini \
+    -llm-model gemini-2.5-flash \
+    -gemini-api-key-file ~/.gemini-api-key
+```
+
+The `-anthropic-api-key-file` and `-openai-api-key-file` flags behave
+identically for their own providers:
+
+```bash
+./bin/pgedge-nla-cli \
+    -llm-provider anthropic \
+    -anthropic-api-key-file ~/.anthropic-api-key
 ```
 
 Available MCP authentication flags:
@@ -277,9 +302,10 @@ mcp:
 # LLM PROVIDER CONFIGURATION
 # ============================================================================
 llm:
-    # Provider: "anthropic", "openai", or "ollama"
+    # Provider: "anthropic", "openai", "gemini", or "ollama"
     # anthropic: Uses Anthropic's Claude API (requires API key)
     # openai: Uses OpenAI's GPT API (requires API key)
+    # gemini: Uses Google's Gemini API (requires API key)
     # ollama: Uses locally running Ollama server (no API key needed)
     # Default: anthropic
     # Environment variable: PGEDGE_LLM_PROVIDER
@@ -289,8 +315,10 @@ llm:
     # Model to use
     # Anthropic models: claude-sonnet-4-20250514, claude-opus-4-20250514, etc.
     # OpenAI models: gpt-5-main, gpt-5-thinking, gpt-4o, gpt-4-turbo, gpt-3.5-turbo, etc.
+    # Gemini models: gemini-2.5-flash, gemini-2.5-pro, etc.
     # Ollama models: llama3, llama3.1, mistral, gpt-oss:20b, etc.
-    # Default: claude-sonnet-4-20250514 (anthropic), gpt-5-main (openai), or llama3 (ollama)
+    # Default: claude-sonnet-4-5-20250929 (anthropic), gpt-4o (openai),
+    # gemini-2.5-flash (gemini), or qwen3-coder:latest (ollama)
     # Environment variable: PGEDGE_LLM_MODEL
     # Command line flag: -llm-model
     model: claude-sonnet-4-20250514
@@ -302,11 +330,12 @@ llm:
     # Get your API key from: https://console.anthropic.com/
     #
     # Priority (highest to lowest):
-    # 1. Environment variable: PGEDGE_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY
-    # 2. API key file: anthropic_api_key_file
-    # 3. Direct config value: anthropic_api_key (not recommended)
+    # 1. Command line flag: -anthropic-api-key or -anthropic-api-key-file
+    # 2. Environment variable: PGEDGE_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY
+    # 3. API key file: anthropic_api_key_file
+    # 4. Direct config value: anthropic_api_key (not recommended)
     #
-    # Command line flag: -anthropic-api-key
+    # Command line flags: -anthropic-api-key, -anthropic-api-key-file
     #
     # Option 1: Environment variable (recommended for development)
     # export PGEDGE_ANTHROPIC_API_KEY="sk-ant-your-key-here"
@@ -329,11 +358,12 @@ llm:
     # Get your API key from: https://platform.openai.com/
     #
     # Priority (highest to lowest):
-    # 1. Environment variable: PGEDGE_OPENAI_API_KEY or OPENAI_API_KEY
-    # 2. API key file: openai_api_key_file
-    # 3. Direct config value: openai_api_key (not recommended)
+    # 1. Command line flag: -openai-api-key or -openai-api-key-file
+    # 2. Environment variable: PGEDGE_OPENAI_API_KEY or OPENAI_API_KEY
+    # 3. API key file: openai_api_key_file
+    # 4. Direct config value: openai_api_key (not recommended)
     #
-    # Command line flag: -openai-api-key
+    # Command line flags: -openai-api-key, -openai-api-key-file
     #
     # Option 1: Environment variable (recommended for development)
     # export PGEDGE_OPENAI_API_KEY="sk-proj-your-key-here"
@@ -349,19 +379,38 @@ llm:
     # Leave empty to use default (https://api.openai.com)
     # openai_base_url: "https://your-proxy.example.com"
 
+    # -------------------------
+    # Gemini Configuration
+    # -------------------------
+    # API key for Google Gemini
+    # Get your API key from: https://aistudio.google.com/
+    #
+    # Priority (highest to lowest):
+    # 1. Command line flag: -gemini-api-key or -gemini-api-key-file
+    # 2. Environment variable: PGEDGE_GEMINI_API_KEY or GEMINI_API_KEY
+    # 3. API key file: gemini_api_key_file
+    # 4. Direct config value: gemini_api_key (not recommended)
+    #
+    # Option 1: Environment variable (recommended for development)
+    # export PGEDGE_GEMINI_API_KEY="your-key-here"
+    #
+    # Option 2: API key file (recommended for production)
+    gemini_api_key_file: ~/.gemini-api-key
+    #
+    # Option 3: Direct value (not recommended - use env var or file)
+    # gemini_api_key: your-gemini-api-key-here
+    #
+    # Optional: Custom base URL for API proxy
+    # Environment variable: PGEDGE_GEMINI_BASE_URL
+    # Leave empty to use default (https://generativelanguage.googleapis.com)
+    # gemini_base_url: "https://your-proxy.example.com"
+
     # Maximum tokens for LLM response
     # For GPT-5 and o-series models, automatically uses max_completion_tokens
     # For older models, uses max_tokens
     # Default: 4096
     # Command line flag: (not available)
     max_tokens: 4096
-
-    # Temperature for sampling (0.0-1.0)
-    # Lower = more focused/deterministic, Higher = more creative/random
-    # Note: GPT-5 and o-series models only support default temperature (1)
-    # Default: 0.7
-    # Command line flag: (not available)
-    temperature: 0.7
 
     # -------------------------
     # Ollama Configuration

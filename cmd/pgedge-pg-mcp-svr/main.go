@@ -34,10 +34,12 @@ import (
 	"pgedge-postgres-mcp/internal/conversations"
 	"pgedge-postgres-mcp/internal/database"
 	"pgedge-postgres-mcp/internal/definitions"
+	"pgedge-postgres-mcp/internal/httperror"
 	"pgedge-postgres-mcp/internal/llmtracing"
 	"pgedge-postgres-mcp/internal/mcp"
 	"pgedge-postgres-mcp/internal/openapi"
 	"pgedge-postgres-mcp/internal/prompts"
+	"pgedge-postgres-mcp/internal/redact"
 	"pgedge-postgres-mcp/internal/resources"
 	"pgedge-postgres-mcp/internal/tools"
 	"pgedge-postgres-mcp/internal/tracing"
@@ -69,6 +71,7 @@ func main() {
 	noAuth := flag.Bool("no-auth", false, "Disable API token authentication in HTTP mode")
 	debug := flag.Bool("debug", false, "Enable debug logging (logs HTTP requests/responses)")
 	traceFile := flag.String("trace-file", "", "Path to trace output file (JSONL format)")
+	traceMetadataOnly := flag.Bool("trace-metadata-only", false, "Omit parameters/results from trace entries, keeping only call metadata")
 	tokenFilePath := flag.String("token-file", "", "Path to API token file")
 	showOpenAPI := flag.Bool("openapi", false, "Output OpenAPI specification as JSON and exit")
 
@@ -79,6 +82,9 @@ func main() {
 	dbUser := flag.String("db-user", "", "Database user")
 	dbPassword := flag.String("db-password", "", "Database password")
 	dbSSLMode := flag.String("db-sslmode", "", "Database SSL mode (disable, require, verify-ca, verify-full)")
+	dbSSLCert := flag.String("db-sslcert", "", "Path to the client certificate file, for client certificate authentication")
+	dbSSLKey := flag.String("db-sslkey", "", "Path to the client private key file, for client certificate authentication")
+	dbSSLRootCert := flag.String("db-sslrootcert", "", "Path to the CA certificate file used to verify the server; only used when -db-sslmode is require, verify-ca, or verify-full")
 	dbHosts := flag.String("db-hosts", "", "Comma-separated host:port pairs for multi-host connections (e.g., \"host1:5432,host2:5433\")")
 	dbTargetSessionAttrs := flag.String("db-target-session-attrs", "", "Target session attributes for multi-host (e.g., \"read-write\", \"any\", \"primary\", \"standby\")")
 
@@ -352,6 +358,15 @@ func main() {
 		case "db-sslmode":
 			cliFlags.DBSSLSet = true
 			cliFlags.DBSSLMode = *dbSSLMode
+		case "db-sslcert":
+			cliFlags.DBSSLCertSet = true
+			cliFlags.DBSSLCert = *dbSSLCert
+		case "db-sslkey":
+			cliFlags.DBSSLKeySet = true
+			cliFlags.DBSSLKey = *dbSSLKey
+		case "db-sslrootcert":
+			cliFlags.DBSSLRootCertSet = true
+			cliFlags.DBSSLRootCert = *dbSSLRootCert
 		case "db-hosts":
 			cliFlags.DBHostsSet = true
 			cliFlags.DBHosts = *dbHosts
@@ -361,6 +376,9 @@ func main() {
 		case "trace-file":
 			cliFlags.TraceFileSet = true
 			cliFlags.TraceFile = *traceFile
+		case "trace-metadata-only":
+			cliFlags.TraceMetadataOnlySet = true
+			cliFlags.TraceMetadataOnly = *traceMetadataOnly
 		}
 	})
 
@@ -398,6 +416,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Register the configured provider credentials for redaction before
+	// anything can fail and quote one back. An LLM provider that rejects a key
+	// commonly names it in the error body it returns, and that body is relayed
+	// into HTTP responses and trace entries; registering the values here lets
+	// them be matched exactly, in addition to the key formats recognised by
+	// pattern.
+	redact.Register(
+		cfg.LLM.AnthropicAPIKey,
+		cfg.LLM.OpenAIAPIKey,
+		cfg.LLM.GeminiAPIKey,
+		cfg.Embedding.VoyageAPIKey,
+		cfg.Embedding.OpenAIAPIKey,
+		cfg.Embedding.GeminiAPIKey,
+		cfg.Knowledgebase.EmbeddingVoyageAPIKey,
+		cfg.Knowledgebase.EmbeddingOpenAIAPIKey,
+		cfg.Knowledgebase.EmbeddingGeminiAPIKey,
+	)
+
 	// Set default token file path if not specified and HTTP is enabled
 	if cfg.HTTP.Enabled && cfg.HTTP.Auth.TokenFile == "" {
 		cfg.HTTP.Auth.TokenFile = auth.GetDefaultTokenPath(execPath)
@@ -423,8 +459,10 @@ func main() {
 
 	// Initialize tracing if configured
 	if cfg.TraceFile != "" {
-		if err := tracing.Initialize(cfg.TraceFile); err != nil {
+		if err := tracing.Initialize(cfg.TraceFile, cfg.IsTraceMetadataOnly()); err != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: Failed to initialize tracing: %v\n", err)
+		} else if cfg.IsTraceMetadataOnly() {
+			fmt.Fprintf(os.Stderr, "Tracing: ENABLED (%s, metadata-only)\n", cfg.TraceFile)
 		} else {
 			fmt.Fprintf(os.Stderr, "Tracing: ENABLED (%s)\n", cfg.TraceFile)
 		}
@@ -767,17 +805,48 @@ func main() {
 
 	if cfg.HTTP.Enabled {
 		// HTTP/HTTPS mode
+		// Decide how the client address is determined before serving anything,
+		// so that a configuration which cannot be honoured safely fails at
+		// startup rather than silently falling back at request time. The error
+		// has its own variable because err carries the server's exit status for
+		// the remainder of this block and must not be shadowed here.
+		clientIPResolver, clientIPErr := auth.NewClientIPResolver(
+			cfg.HTTP.ClientIP.Source,
+			cfg.HTTP.ClientIP.Header,
+			cfg.HTTP.ClientIP.TrustedProxies)
+		if clientIPErr != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: Invalid client IP configuration: %v\n", clientIPErr)
+			os.Exit(1)
+		}
+		if strings.EqualFold(cfg.HTTP.ClientIP.Source, auth.ClientIPSourceHeader) {
+			fmt.Fprintf(os.Stderr, "Client addresses read from %s, trusting %d proxy entries\n",
+				cfg.HTTP.ClientIP.Header, len(cfg.HTTP.ClientIP.TrustedProxies))
+		}
+
+		// Fail at startup rather than at the first request if an origin
+		// is malformed, and report the effective policy either way, so an
+		// operator can see whether the bundled web client will be
+		// accepted from wherever it is actually served.
+		originPolicy, originErr := mcp.NewOriginPolicy(cfg.HTTP.AllowedOrigins)
+		if originErr != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: Invalid Origin configuration: %v\n", originErr)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "Accepting browser requests from: %s\n", originPolicy.Describe())
+
 		// Create HTTP server configuration
 		httpConfig := &mcp.HTTPConfig{
-			Addr:        cfg.HTTP.Address,
-			TLSEnable:   cfg.HTTP.TLS.Enabled,
-			CertFile:    cfg.HTTP.TLS.CertFile,
-			KeyFile:     cfg.HTTP.TLS.KeyFile,
-			ChainFile:   cfg.HTTP.TLS.ChainFile,
-			AuthEnabled: cfg.HTTP.Auth.Enabled,
-			TokenStore:  tokenStore,
-			UserStore:   userStore,
-			Debug:       *debug,
+			Addr:           cfg.HTTP.Address,
+			TLSEnable:      cfg.HTTP.TLS.Enabled,
+			CertFile:       cfg.HTTP.TLS.CertFile,
+			KeyFile:        cfg.HTTP.TLS.KeyFile,
+			ChainFile:      cfg.HTTP.TLS.ChainFile,
+			AuthEnabled:    cfg.HTTP.Auth.Enabled,
+			TokenStore:     tokenStore,
+			UserStore:      userStore,
+			ClientIP:       clientIPResolver,
+			AllowedOrigins: cfg.HTTP.AllowedOrigins,
+			Debug:          *debug,
 		}
 
 		// Setup additional HTTP handlers
@@ -791,16 +860,16 @@ func main() {
 					// Extract token from Authorization header
 					authHeader := r.Header.Get("Authorization")
 					if authHeader == "" {
-						http.Error(w, "Missing Authorization header",
-							http.StatusUnauthorized)
+						httperror.Write(w, http.StatusUnauthorized,
+							"Missing Authorization header")
 						return
 					}
 
 					// Extract Bearer token
 					token := strings.TrimPrefix(authHeader, "Bearer ")
 					if token == authHeader {
-						http.Error(w, "Invalid Authorization header format",
-							http.StatusUnauthorized)
+						httperror.Write(w, http.StatusUnauthorized,
+							"Invalid Authorization header format")
 						return
 					}
 
@@ -809,13 +878,13 @@ func main() {
 						// Try session token if user auth is enabled
 						if userStore != nil {
 							if _, err := userStore.ValidateSessionToken(token); err != nil {
-								http.Error(w, "Invalid or expired token",
-									http.StatusUnauthorized)
+								httperror.Write(w, http.StatusUnauthorized,
+									"Invalid or expired token")
 								return
 							}
 						} else {
-							http.Error(w, "Invalid or expired token",
-								http.StatusUnauthorized)
+							httperror.Write(w, http.StatusUnauthorized,
+								"Invalid or expired token")
 							return
 						}
 					}
@@ -855,6 +924,13 @@ func main() {
 				}
 
 				// Validate session token and get username
+				if userStore == nil {
+					//nolint:errcheck // Encoding a simple map should never fail
+					json.NewEncoder(w).Encode(map[string]any{
+						"authenticated": false,
+					})
+					return
+				}
 				username, err := userStore.ValidateSessionToken(token)
 				if err != nil {
 					//nolint:errcheck // Encoding a simple map should never fail
@@ -882,7 +958,6 @@ func main() {
 						Model:             cfg.LLM.Model,
 						BaseURL:           cfg.LLM.AnthropicBaseURL,
 						MaxTokens:         llm.Int(cfg.LLM.MaxTokens),
-						Temperature:       llm.Float(cfg.LLM.Temperature),
 						PerAttemptTimeout: time.Duration(cfg.LLM.PerAttemptTimeout) * time.Second,
 					}
 				}
@@ -892,7 +967,6 @@ func main() {
 						Model:             cfg.LLM.Model,
 						BaseURL:           cfg.LLM.OpenAIBaseURL,
 						MaxTokens:         llm.Int(cfg.LLM.MaxTokens),
-						Temperature:       llm.Float(cfg.LLM.Temperature),
 						PerAttemptTimeout: time.Duration(cfg.LLM.PerAttemptTimeout) * time.Second,
 					}
 				}
@@ -901,7 +975,6 @@ func main() {
 						Model:             cfg.LLM.Model,
 						BaseURL:           cfg.LLM.OllamaURL,
 						MaxTokens:         llm.Int(cfg.LLM.MaxTokens),
-						Temperature:       llm.Float(cfg.LLM.Temperature),
 						PerAttemptTimeout: time.Duration(cfg.LLM.PerAttemptTimeout) * time.Second,
 					}
 				}
@@ -909,8 +982,8 @@ func main() {
 					providers["gemini"] = llm.Options{
 						APIKey:            cfg.LLM.GeminiAPIKey,
 						Model:             cfg.LLM.Model,
+						BaseURL:           cfg.LLM.GeminiBaseURL,
 						MaxTokens:         llm.Int(cfg.LLM.MaxTokens),
-						Temperature:       llm.Float(cfg.LLM.Temperature),
 						PerAttemptTimeout: time.Duration(cfg.LLM.PerAttemptTimeout) * time.Second,
 					}
 				}
@@ -927,8 +1000,14 @@ func main() {
 					OnResponse:      llmtracing.OnResponse,
 					OnError:         llmtracing.OnError,
 				})
+				// Filter the proxy's responses on their way out. The proxy
+				// builds its error bodies from the provider's own message, and
+				// providers quote the key they rejected when authentication
+				// fails, so there is no call site here at which the text could
+				// be cleaned before it is written.
 				mux.Handle("/api/llm/",
-					authWrapper(http.StripPrefix("/api/llm", p.Handler()).ServeHTTP))
+					authWrapper(redact.Handler(
+						http.StripPrefix("/api/llm", p.Handler())).ServeHTTP))
 			}
 
 			// Database listing and selection endpoints
@@ -945,7 +1024,8 @@ func main() {
 			}
 			mux.HandleFunc("/api/openapi.json", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
-					http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+					w.Header().Set("Allow", http.MethodGet)
+					httperror.Write(w, http.StatusMethodNotAllowed, "Method not allowed")
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -993,6 +1073,8 @@ func main() {
 				apiKeyStatus = "loaded"
 			} else if cfg.Knowledgebase.EmbeddingOpenAIAPIKey != "" {
 				apiKeyStatus = "loaded"
+			} else if cfg.Knowledgebase.EmbeddingGeminiAPIKey != "" {
+				apiKeyStatus = "loaded"
 			}
 			fmt.Fprintf(os.Stderr, "Knowledgebase: ENABLED (provider: %s, model: %s, API key: %s)\n",
 				cfg.Knowledgebase.EmbeddingProvider, cfg.Knowledgebase.EmbeddingModel, apiKeyStatus)
@@ -1020,16 +1102,38 @@ func main() {
 			DBPassSet:               cliFlags.DBPassSet,
 			DBSSLMode:               *dbSSLMode,
 			DBSSLSet:                cliFlags.DBSSLSet,
+			DBSSLCert:               *dbSSLCert,
+			DBSSLCertSet:            cliFlags.DBSSLCertSet,
+			DBSSLKey:                *dbSSLKey,
+			DBSSLKeySet:             cliFlags.DBSSLKeySet,
+			DBSSLRootCert:           *dbSSLRootCert,
+			DBSSLRootCertSet:        cliFlags.DBSSLRootCertSet,
 			DBHosts:                 *dbHosts,
 			DBHostsSet:              cliFlags.DBHostsSet,
 			DBTargetSessionAttrs:    *dbTargetSessionAttrs,
 			DBTargetSessionAttrsSet: cliFlags.DBTargetSessionAttrsSet,
+			TraceFile:               *traceFile,
+			TraceFileSet:            cliFlags.TraceFileSet,
+			TraceMetadataOnly:       *traceMetadataOnly,
+			TraceMetadataOnlySet:    cliFlags.TraceMetadataOnlySet,
 		}
 		reloadableCfg := config.NewReloadableConfig(cfg, configPath, reloadCLIFlags)
 
 		// Register callback to update client manager when databases change
 		reloadableCfg.OnReload(func(newCfg *config.Config) {
 			clientManager.UpdateDatabaseConfigs(newCfg.Databases)
+		})
+
+		// trace_metadata_only can change on a running server: unlike
+		// trace_file itself (opening/closing the trace file is a
+		// startup-only decision behind tracing.Initialize's sync.Once),
+		// it's just a flag Log() consults on every call, so there's no
+		// reason an operator should need a restart just to turn
+		// redaction on or off.
+		reloadableCfg.OnReload(func(newCfg *config.Config) {
+			if tracing.IsEnabled() {
+				tracing.SetMetadataOnly(newCfg.IsTraceMetadataOnly())
+			}
 		})
 
 		// Start SIGHUP listener

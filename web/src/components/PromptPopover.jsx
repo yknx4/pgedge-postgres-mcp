@@ -41,6 +41,7 @@ const PromptPopover = ({
     prompts = [],
     onExecute,
     executing = false,
+    disabled = false,
 }) => {
     const [selectedPromptName, setSelectedPromptName] = useState('');
     const [argumentValues, setArgumentValues] = useState({});
@@ -196,15 +197,17 @@ const PromptPopover = ({
                 vertical: 'bottom',
                 horizontal: 'right',
             }}
-            PaperProps={{
-                sx: {
-                    bgcolor: isDark ? '#1E293B' : '#FFFFFF',
-                    border: '1px solid',
-                    borderColor: isDark ? '#334155' : '#E5E7EB',
-                    borderRadius: 1,
-                    boxShadow: isDark
-                        ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
-                        : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+            slotProps={{
+                paper: {
+                    sx: {
+                        bgcolor: isDark ? '#1E293B' : '#FFFFFF',
+                        border: '1px solid',
+                        borderColor: isDark ? '#334155' : '#E5E7EB',
+                        borderRadius: 1,
+                        boxShadow: isDark
+                            ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
+                            : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+                    },
                 },
             }}
         >
@@ -245,12 +248,14 @@ const PromptPopover = ({
                         disabled={executing}
                         sx={selectStyles}
                         MenuProps={{
-                            PaperProps: {
-                                sx: {
-                                    bgcolor: isDark ? '#1E293B' : '#FFFFFF',
-                                    border: '1px solid',
-                                    borderColor: isDark ? '#334155' : '#E5E7EB',
-                                    borderRadius: 1,
+                            slotProps: {
+                                paper: {
+                                    sx: {
+                                        bgcolor: isDark ? '#1E293B' : '#FFFFFF',
+                                        border: '1px solid',
+                                        borderColor: isDark ? '#334155' : '#E5E7EB',
+                                        borderRadius: 1,
+                                    },
                                 },
                             },
                         }}
@@ -387,7 +392,7 @@ const PromptPopover = ({
                             fullWidth
                             variant="contained"
                             onClick={handleExecute}
-                            disabled={executing}
+                            disabled={executing || disabled}
                             startIcon={executing ? <CircularProgress size={16} sx={{ color: '#FFFFFF' }} /> : <PlayArrowIcon />}
                             sx={{
                                 bgcolor: '#15AABF',
@@ -439,6 +444,7 @@ PromptPopover.propTypes = {
     })),
     onExecute: PropTypes.func.isRequired,
     executing: PropTypes.bool,
+    disabled: PropTypes.bool,
 };
 
 export default PromptPopover;

@@ -103,6 +103,32 @@ http:
         # - List tokens:  ./bin/pgedge-postgres-mcp -list-tokens
         # - Remove token: ./bin/pgedge-postgres-mcp -remove-token <id>
 
+    # Client address resolution, used for login rate limiting and logging
+    client_ip:
+        # Where the client address is read from
+        # "socket" takes it from the network connection and ignores
+        #          forwarding headers; correct when clients connect directly
+        # "header" takes it from the header below, but only when the
+        #          connection comes from a trusted proxy listed underneath
+        # Default: socket
+        # Environment variable: PGEDGE_HTTP_CLIENT_IP_SOURCE
+        source: socket
+
+        # Forwarding header consulted when source is "header"
+        # X-Forwarded-For is also supported and is read from right to left,
+        # skipping trusted proxies, because each proxy appends to it
+        # Default: X-Real-IP
+        # Environment variable: PGEDGE_HTTP_CLIENT_IP_HEADER
+        header: X-Real-IP
+
+        # Addresses or CIDR blocks permitted to set that header; the header is
+        # ignored on connections from anywhere else. Required when source is
+        # "header", as the server otherwise refuses to start
+        # Default: empty (no proxy is trusted)
+        # Environment variable: PGEDGE_HTTP_CLIENT_IP_TRUSTED_PROXIES
+        #                       (comma-separated)
+        trusted_proxies: []
+
 # ============================================================================
 # ENCRYPTION SECRET FILE (Optional)
 # ============================================================================
@@ -222,6 +248,15 @@ databases:
       # Default: prefer
       sslmode: "prefer"
 
+      # Client certificate authentication, used instead of, or alongside,
+      # a password. sslcert and sslkey must be set together.
+      # sslcert: "/path/to/client.crt"
+      # sslkey: "/path/to/client.key"
+
+      # CA certificate used to verify the server. Only consulted when
+      # sslmode is require, verify-ca, or verify-full.
+      # sslrootcert: "/path/to/ca.crt"
+
       # Connection pool settings
       # Default: 4 max connections, 0 min connections, 30m idle time
       pool_max_conns: 4
@@ -289,16 +324,17 @@ embedding:
     # Default: false
     enabled: true
 
-    # Embedding provider: "openai", "voyage", or "ollama"
+    # Embedding provider: "openai", "voyage", "gemini", or "ollama"
     # Default: ollama
     provider: "openai"
 
     # Model name (provider-specific)
     # OpenAI: text-embedding-3-small (1536 dim), text-embedding-3-large (3072 dim)
     # Voyage: voyage-3 (1024 dim), voyage-3-lite (512 dim)
+    # Gemini: gemini-embedding-001 (3072 dim)
     # Ollama: nomic-embed-text (768 dim), mxbai-embed-large (1024 dim)
     # Default: nomic-embed-text (ollama), text-embedding-3-small (openai),
-    #          voyage-3 (voyage)
+    #          voyage-3 (voyage), gemini-embedding-001 (gemini)
     model: "text-embedding-3-small"
 
     # API key configuration (see notes below for priority)
@@ -318,6 +354,14 @@ embedding:
     # Leave empty to use default (https://api.voyageai.com/v1/embeddings)
     # voyage_base_url: "https://your-proxy.example.com/v1/embeddings"
 
+    # For Google Gemini
+    # gemini_api_key_file: "~/.gemini-api-key"
+    # gemini_api_key: ""  # Not recommended - use file or env var
+
+    # Optional: Custom Gemini API base URL (for proxies)
+    # Leave empty to use default (https://generativelanguage.googleapis.com)
+    # gemini_base_url: "https://your-proxy.example.com"
+
     # For Ollama
     ollama_url: "http://localhost:11434"
 
@@ -332,15 +376,17 @@ llm:
     # Default: false (disabled for stdio mode)
     enabled: false
 
-    # LLM provider: "anthropic", "openai", or "ollama"
+    # LLM provider: "anthropic", "openai", "gemini", or "ollama"
     # Default: anthropic
     provider: "anthropic"
 
     # Model name (provider-specific)
     # Anthropic: claude-sonnet-4-5, claude-opus-4-5
     # OpenAI: gpt-5, gpt-4o, gpt-4-turbo
+    # Gemini: gemini-2.5-flash, gemini-2.5-pro
     # Ollama: llama3, llama3.1, mistral
-    # Default: claude-sonnet-4-5 (anthropic), gpt-5 (openai), llama3 (ollama)
+    # Default: claude-sonnet-4-5 (anthropic), gpt-5 (openai),
+    #          gemini-2.5-flash (gemini), llama3 (ollama)
     model: "claude-sonnet-4-5"
 
     # API key configuration (see notes below for priority)
@@ -360,12 +406,20 @@ llm:
     # Leave empty to use default (https://api.openai.com)
     # openai_base_url: "https://your-proxy.example.com"
 
+    # For Gemini
+    gemini_api_key_file: "~/.gemini-api-key"
+    # gemini_api_key: ""  # Not recommended - use file or env var
+
+    # Optional: Custom Gemini API base URL (for proxies)
+    # Leave empty to use default
+    # (https://generativelanguage.googleapis.com)
+    # gemini_base_url: "https://your-proxy.example.com"
+
     # For Ollama
     ollama_url: "http://localhost:11434"
 
     # LLM generation settings
     max_tokens: 4096
-    temperature: 0.7
 
 # ============================================================================
 # KNOWLEDGEBASE CONFIGURATION
@@ -386,14 +440,14 @@ knowledgebase:
     # IMPORTANT: This is INDEPENDENT from the embedding.provider setting above.
     # You can use different providers for semantic search vs. generate_embeddings tool.
     # Must match the provider used to build the knowledgebase
-    # Options: "voyage", "openai", or "ollama"
+    # Options: "voyage", "openai", "gemini", or "ollama"
     # Default: ollama
     embedding_provider: "voyage"
 
     # Embedding model (provider-specific)
     # Must match the model used to build the knowledgebase
     # Default: nomic-embed-text (ollama), text-embedding-3-small (openai),
-    #          voyage-3 (voyage)
+    #          voyage-3 (voyage), gemini-embedding-001 (gemini)
     embedding_model: "voyage-3"
 
     # API Key Configuration (INDEPENDENT from embedding and LLM sections)
@@ -402,19 +456,23 @@ knowledgebase:
     # Environment variables:
     #   - PGEDGE_KB_VOYAGE_API_KEY or VOYAGE_API_KEY
     #   - PGEDGE_KB_OPENAI_API_KEY or OPENAI_API_KEY
+    #   - PGEDGE_KB_GEMINI_API_KEY or GEMINI_API_KEY
     #   - PGEDGE_KB_OLLAMA_URL
 
     # Option 1: API key files (RECOMMENDED)
     embedding_voyage_api_key_file: "~/.voyage-api-key"  # For Voyage AI
     # embedding_openai_api_key_file: "~/.openai-api-key"  # For OpenAI
+    # embedding_gemini_api_key_file: "~/.gemini-api-key"  # For Gemini
 
     # Option 2: Direct API keys (NOT RECOMMENDED)
     # embedding_voyage_api_key: ""  # Leave empty - use env var or file instead
     # embedding_openai_api_key: ""  # Leave empty - use env var or file instead
+    # embedding_gemini_api_key: ""  # Leave empty - use env var or file instead
 
     # Optional: Custom base URLs for API proxies
     # embedding_voyage_base_url: "https://your-proxy.example.com/v1/embeddings"
     # embedding_openai_base_url: "https://your-proxy.example.com/v1"
+    # embedding_gemini_base_url: "https://your-proxy.example.com"
 
     # For Ollama (local)
     embedding_ollama_url: "http://localhost:11434"
@@ -512,13 +570,16 @@ custom_definitions_path: ""
 #    Embedding tool (generate_embeddings):
 #      - PGEDGE_OPENAI_API_KEY or OPENAI_API_KEY
 #      - PGEDGE_VOYAGE_API_KEY or VOYAGE_API_KEY
+#      - PGEDGE_GEMINI_API_KEY or GEMINI_API_KEY
 #      - PGEDGE_OLLAMA_URL
 #    LLM proxy (web client):
 #      - PGEDGE_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY
 #      - PGEDGE_OPENAI_API_KEY or OPENAI_API_KEY
+#      - PGEDGE_GEMINI_API_KEY or GEMINI_API_KEY
 #    Knowledgebase search (INDEPENDENT):
 #      - PGEDGE_KB_VOYAGE_API_KEY or VOYAGE_API_KEY
 #      - PGEDGE_KB_OPENAI_API_KEY or OPENAI_API_KEY
+#      - PGEDGE_KB_GEMINI_API_KEY or GEMINI_API_KEY
 #      - PGEDGE_KB_OLLAMA_URL
 #
 # 2. API key files (RECOMMENDED):
@@ -540,12 +601,17 @@ custom_definitions_path: ""
 #   LLM providers:
 #     - PGEDGE_ANTHROPIC_BASE_URL (default: https://api.anthropic.com)
 #     - PGEDGE_OPENAI_BASE_URL (default: https://api.openai.com)
+#     - PGEDGE_GEMINI_BASE_URL
+#       (default: https://generativelanguage.googleapis.com)
 #   Embedding providers:
 #     - PGEDGE_VOYAGE_BASE_URL (default: https://api.voyageai.com/v1/embeddings)
 #     - PGEDGE_OPENAI_EMBEDDING_BASE_URL (default: https://api.openai.com/v1)
+#     - PGEDGE_GEMINI_EMBEDDING_BASE_URL
+#       (default: https://generativelanguage.googleapis.com)
 #   Knowledgebase embedding:
 #     - PGEDGE_KB_VOYAGE_BASE_URL
 #     - PGEDGE_KB_OPENAI_BASE_URL
+#     - PGEDGE_KB_GEMINI_BASE_URL
 #
 # Leave empty to use the default provider URLs.
 ```

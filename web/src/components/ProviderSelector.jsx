@@ -25,7 +25,6 @@ import {
 } from '@mui/material';
 import {
     Settings as SettingsIcon,
-    Delete as DeleteIcon,
 } from '@mui/icons-material';
 import PreferencesPopover from './PreferencesPopover';
 
@@ -44,8 +43,6 @@ const ProviderSelector = React.memo(({
     onDebugChange,
     disabled,
     loadingModels,
-    onClear,
-    hasMessages = false,
 }) => {
     const [preferencesAnchor, setPreferencesAnchor] = useState(null);
     const theme = useTheme();
@@ -114,15 +111,17 @@ const ProviderSelector = React.memo(({
                     disabled={disabled}
                     sx={selectStyles}
                     MenuProps={{
-                        PaperProps: {
-                            sx: {
-                                bgcolor: isDark ? '#1E293B' : '#FFFFFF',
-                                border: '1px solid',
-                                borderColor: isDark ? '#334155' : '#E5E7EB',
-                                borderRadius: 1,
-                                boxShadow: isDark
-                                    ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
-                                    : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+                        slotProps: {
+                            paper: {
+                                sx: {
+                                    bgcolor: isDark ? '#1E293B' : '#FFFFFF',
+                                    border: '1px solid',
+                                    borderColor: isDark ? '#334155' : '#E5E7EB',
+                                    borderRadius: 1,
+                                    boxShadow: isDark
+                                        ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
+                                        : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+                                },
                             },
                         },
                     }}
@@ -164,16 +163,18 @@ const ProviderSelector = React.memo(({
                     disabled={disabled || loadingModels}
                     sx={selectStyles}
                     MenuProps={{
-                        PaperProps: {
-                            sx: {
-                                bgcolor: isDark ? '#1E293B' : '#FFFFFF',
-                                border: '1px solid',
-                                borderColor: isDark ? '#334155' : '#E5E7EB',
-                                borderRadius: 1,
-                                boxShadow: isDark
-                                    ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
-                                    : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
-                                maxHeight: 300,
+                        slotProps: {
+                            paper: {
+                                sx: {
+                                    bgcolor: isDark ? '#1E293B' : '#FFFFFF',
+                                    border: '1px solid',
+                                    borderColor: isDark ? '#334155' : '#E5E7EB',
+                                    borderRadius: 1,
+                                    boxShadow: isDark
+                                        ? '0 10px 15px -3px rgba(0, 0, 0, 0.3)'
+                                        : '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
+                                    maxHeight: 300,
+                                },
                             },
                         },
                     }}
@@ -221,26 +222,6 @@ const ProviderSelector = React.memo(({
                 debug={debug}
                 onDebugChange={onDebugChange}
             />
-
-            {/* Clear Button */}
-            {hasMessages && (
-                <Tooltip title="Clear Conversation">
-                    <IconButton
-                        onClick={onClear}
-                        disabled={disabled}
-                        size="small"
-                        sx={{
-                            ...iconButtonStyles,
-                            '&:hover': {
-                                bgcolor: isDark ? alpha('#EF4444', 0.08) : alpha('#EF4444', 0.04),
-                                color: '#EF4444',
-                            },
-                        }}
-                    >
-                        <DeleteIcon />
-                    </IconButton>
-                </Tooltip>
-            )}
         </Box>
     );
 });
@@ -268,8 +249,6 @@ ProviderSelector.propTypes = {
     onDebugChange: PropTypes.func.isRequired,
     disabled: PropTypes.bool.isRequired,
     loadingModels: PropTypes.bool.isRequired,
-    onClear: PropTypes.func,
-    hasMessages: PropTypes.bool,
 };
 
 export default ProviderSelector;

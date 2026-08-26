@@ -1,4 +1,4 @@
-.PHONY: build build-server build-client clean clean-server clean-client test test-server test-client run install help lint lint-server lint-client fmt format gofmt openapi
+.PHONY: all build build-server build-client clean clean-server clean-client test test-server test-client test-web run install help lint lint-server lint-client vulncheck fmt format gofmt openapi
 
 # Binary names and directories
 SERVER_BINARY=pgedge-postgres-mcp
@@ -6,6 +6,7 @@ CLIENT_BINARY=pgedge-nla-cli
 BIN_DIR=bin
 SERVER_CMD_DIR=cmd/pgedge-pg-mcp-svr
 CLIENT_CMD_DIR=cmd/pgedge-pg-mcp-cli
+WEB_DIR=web
 
 # Build variables
 GO=go
@@ -84,17 +85,45 @@ clean-client:
 	@echo "Client clean complete"
 
 # Run all tests
-test: test-server test-client
+test: test-server test-client test-web
 
 # Run server tests
+# Lists every server-side package that has tests. The client-side packages are
+# covered by test-client, so they are deliberately absent rather than missing.
 test-server:
 	@echo "Running server tests..."
-	$(GO) test -v ./internal/mcp/... ./internal/auth/... ./internal/config/... ./internal/crypto/... ./internal/database/... ./internal/openapi/... ./internal/resources/... ./internal/tools/... ./internal/tracing/... ./$(SERVER_CMD_DIR)/...
+	$(GO) test -v ./internal/api/... ./internal/auth/... ./internal/compactor/... ./internal/config/... ./internal/conversations/... ./internal/crypto/... ./internal/database/... ./internal/definitions/... ./internal/httperror/... ./internal/llmtracing/... ./internal/logging/... ./internal/mcp/... ./internal/openapi/... ./internal/prompts/... ./internal/redact/... ./internal/resources/... ./internal/search/... ./internal/sourceheader/... ./internal/sqltext/... ./internal/tools/... ./internal/tracing/... ./internal/tsv/... ./$(SERVER_CMD_DIR)/...
 
 # Run client tests
 test-client:
 	@echo "Running client tests..."
 	$(GO) test -v ./internal/chat/... ./$(CLIENT_CMD_DIR)/...
+
+# Run web client tests
+# The web client is a separate npm project, so its suite needs its own target
+# rather than a package added to the Go lists above. Dependencies are installed
+# only when node_modules is absent, so a repeat run does not pay for it.
+# A missing npm is reported and skipped rather than failed, matching how the
+# lint targets treat a missing golangci-lint; a failing npm ci, and a failing
+# test, are both hard failures.
+#
+# The recipe changes directory exactly once and tests node_modules from inside
+# $(WEB_DIR). Doing the install with its own "cd $(WEB_DIR)" would leave the
+# shell there for the command after it, since make runs the whole recipe in one
+# shell, and the second cd would then fail on a clean checkout.
+test-web:
+	@echo "Running web client tests..."
+	@if ! command -v npm >/dev/null 2>&1; then \
+		echo "npm not found, skipping web client tests. Install Node.js from:"; \
+		echo "  https://nodejs.org/"; \
+		exit 0; \
+	fi; \
+	cd $(WEB_DIR) || exit 1; \
+	if [ ! -d node_modules ]; then \
+		echo "Installing web client dependencies..."; \
+		npm ci || exit 1; \
+	fi; \
+	npm test -- --run
 
 # Run with example environment
 run:
@@ -176,6 +205,33 @@ lint-client:
 		echo "  or visit https://golangci-lint.run/usage/install/"; \
 	fi
 
+# Check dependencies for known vulnerabilities (requires govulncheck)
+# govulncheck's call-graph analysis prioritizes vulnerabilities this code can
+# actually reach over every advisory affecting a dependency, though it still
+# reports informational package- and module-level findings when no reachable
+# symbol is found.
+# Note that findings in the standard library reflect the toolchain in use, so
+# an out-of-date local Go installation reports issues that CI, which tracks the
+# latest patch release, does not.
+# Unlike the lint targets, a missing tool is an error rather than a warning: a
+# security check that passes silently because it never ran is worse than none.
+# govulncheck's own non-zero exit on findings is propagated, so this target is
+# usable as a gate.
+vulncheck:
+	@echo "Running govulncheck over the module..."
+	@if command -v govulncheck >/dev/null 2>&1; then \
+		govulncheck ./...; \
+	elif [ -n "$$(go env GOBIN)" ] && [ -x "$$(go env GOBIN)/govulncheck" ]; then \
+		$$(go env GOBIN)/govulncheck ./...; \
+	elif [ -x "$$(go env GOPATH)/bin/govulncheck" ]; then \
+		$$(go env GOPATH)/bin/govulncheck ./...; \
+	else \
+		echo "govulncheck not found. Install it with:"; \
+		echo "  go install golang.org/x/vuln/cmd/govulncheck@latest"; \
+		echo "  or visit https://go.dev/doc/tutorial/govulncheck"; \
+		exit 1; \
+	fi
+
 # Show help
 help:
 	@echo "pgEdge Postgres MCP - Makefile commands:"
@@ -193,9 +249,10 @@ help:
 	@echo "  make build-windows  - Build for Windows (amd64)"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test           - Run all tests (server + client)"
+	@echo "  make test           - Run all tests (server + client + web)"
 	@echo "  make test-server    - Run server tests only"
 	@echo "  make test-client    - Run client tests only"
+	@echo "  make test-web       - Run web client tests only"
 	@echo ""
 	@echo "Formatting:"
 	@echo "  make fmt            - Format Go code with go fmt"
@@ -206,6 +263,9 @@ help:
 	@echo "  make lint           - Run linter on all code"
 	@echo "  make lint-server    - Run linter on server code only"
 	@echo "  make lint-client    - Run linter on client code only"
+	@echo ""
+	@echo "Security:"
+	@echo "  make vulncheck      - Check dependencies for known vulnerabilities"
 	@echo ""
 	@echo "Cleaning:"
 	@echo "  make clean          - Remove all build artifacts"

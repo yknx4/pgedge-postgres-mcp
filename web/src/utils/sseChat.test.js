@@ -102,6 +102,76 @@ describe('sseChat', () => {
         ]);
     });
 
+    it('reads tool_use arguments delivered complete on the start event, with no deltas', async () => {
+        // Gemini sends the complete arguments on tool_use_start and never
+        // emits a single tool_use_delta; unlike Anthropic/OpenAI's
+        // incremental-delta style, this must not require a delta to
+        // populate the tool call's input.
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows","input":{"table":"docs"}}}\n\n',
+            'event: done\ndata: {"stop_reason":"tool_use","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.content).toEqual([
+            {
+                type: 'tool_use',
+                tool_use: {
+                    id: 'tu_1',
+                    name: 'count_rows',
+                    input: { table: 'docs' },
+                },
+            },
+        ]);
+    });
+
+    it('takes start-event arguments already encoded as a JSON string as-is', async () => {
+        // A provider delivering pre-encoded arguments must not have them
+        // re-encoded, which would parse back to a quoted string rather
+        // than the object the tool executor expects.
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows","input":"{\\"table\\":\\"docs\\"}"}}\n\n',
+            'event: done\ndata: {"stop_reason":"tool_use"}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.content[0].tool_use.input).toEqual({ table: 'docs' });
+    });
+
+    it('carries a provider signature on tool_use through to the assembled block', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"get_weather","input":{"city":"Rome"},"signature":"sig-abc123"}}\n\n',
+            'event: done\ndata: {"stop_reason":"tool_use","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.content).toEqual([
+            {
+                type: 'tool_use',
+                tool_use: {
+                    id: 'tu_1',
+                    name: 'get_weather',
+                    input: { city: 'Rome' },
+                    signature: 'sig-abc123',
+                },
+            },
+        ]);
+    });
+
+    it('omits the signature field entirely when the server sends none', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows","input":{"table":"docs"}}}\n\n',
+            'event: done\ndata: {"stop_reason":"tool_use"}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.content[0].tool_use).not.toHaveProperty('signature');
+    });
+
     it('throws when the server emits an error event', async () => {
         globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
             'data: {"type":"text","text":"partial"}\n\n',
@@ -121,6 +191,50 @@ describe('sseChat', () => {
         });
 
         await expect(sseChat({ messages: [] })).rejects.toThrow(/HTTP 500/);
+    });
+
+    it('throws the proxy\'s own error message, not the wrapped JSON body', async () => {
+        // The proxy's error responses are `{"error": "<message>"}`. A
+        // caller matching on the message text (e.g. modelErrors.js
+        // recognising a non-chat-model failure) needs the clean message,
+        // not "HTTP 502: {\"error\":\"...\"}" — the un-decoded JSON escape
+        // sequences a provider's own message can carry (Gemini's
+        // response-modality errors carry a literal `\n` between each
+        // accepted modality) would otherwise reach the caller as the
+        // literal two-character sequence rather than a real newline.
+        globalThis.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 502,
+            statusText: 'Bad Gateway',
+            body: null,
+            text: async () => '{"error":"gemini (400): accepts the following combination of response modalities:\\n* AUDIO\\n"}',
+        });
+
+        let caught;
+        try {
+            await sseChat({ messages: [] });
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeDefined();
+        expect(caught.message).toBe('gemini (400): accepts the following combination of response modalities:\n* AUDIO\n');
+        expect(caught.message).not.toContain('HTTP 502');
+        // err.body stays the raw, still-JSON-encoded text: rate-limit
+        // detection elsewhere matches on the wire shape, not the decoded
+        // message.
+        expect(caught.body).toContain('{"error"');
+    });
+
+    it('falls back to the HTTP-prefixed raw text when the body is not the expected JSON shape', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 500,
+            statusText: 'Internal Server Error',
+            body: null,
+            text: async () => 'not json at all',
+        });
+
+        await expect(sseChat({ messages: [] })).rejects.toThrow('HTTP 500: not json at all');
     });
 
     it('forwards Authorization header when sessionToken is provided', async () => {
@@ -149,6 +263,74 @@ describe('sseChat', () => {
 
         const result = await sseChat({ messages: [] });
         expect(result.content).toEqual([{ type: 'text', text: 'Hello world' }]);
+        expect(result.stop_reason).toBe('end_turn');
+    });
+
+    it('infers tool_use when the done frame reports end_turn', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows"}}\n\n',
+            'data: {"type":"tool_use_delta","partial":"{\\"table\\":\\"test_users\\"}"}\n\n',
+            'event: done\ndata: {"stop_reason":"end_turn","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.stop_reason).toBe('tool_use');
+        expect(result.content).toEqual([
+            {
+                type: 'tool_use',
+                tool_use: {
+                    id: 'tu_1',
+                    name: 'count_rows',
+                    input: { table: 'test_users' },
+                },
+            },
+        ]);
+    });
+
+    it('infers tool_use when the done frame omits stop_reason', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"text","text":"Counting."}\n\n',
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows"}}\n\n',
+            'data: {"type":"tool_use_delta","partial":"{}"}\n\n',
+            'event: done\ndata: {"type":"done","usage":{"total_tokens":3}}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.stop_reason).toBe('tool_use');
+    });
+
+    it('infers tool_use from tool_use blocks in the done payload content', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'event: done\ndata: {"stop_reason":"end_turn","content":[{"type":"tool_use","tool_use":{"id":"tu_1","name":"count_rows","input":{}}}]}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.stop_reason).toBe('tool_use');
+    });
+
+    it('leaves a more specific stop_reason untouched', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"tool_use_start","tool_use":{"id":"tu_1","name":"count_rows"}}\n\n',
+            'data: {"type":"tool_use_delta","partial":"{\\"table\\":"}\n\n',
+            'event: done\ndata: {"stop_reason":"max_tokens"}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
+        expect(result.stop_reason).toBe('max_tokens');
+    });
+
+    it('keeps end_turn for a text-only response', async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue(buildStreamResponse([
+            'data: {"type":"text","text":"All done."}\n\n',
+            'event: done\ndata: {"stop_reason":"end_turn"}\n\n',
+        ]));
+
+        const result = await sseChat({ messages: [] });
+
         expect(result.stop_reason).toBe('end_turn');
     });
 
